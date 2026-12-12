@@ -3,6 +3,26 @@
     font-weight: bold;
 }
 
+.goal-up-panel-overdue {
+    color: #ff6b6b;
+}
+
+.goal-up-menu-header {
+    font-weight: bold;
+    font-size: 11pt;
+}
+
+.goal-up-menu-stat {
+    font-size: 9.5pt;
+    color: rgba(255, 255, 255, 0.78);
+}
+
+.goal-up-menu-overdue {
+    font-size: 9.5pt;
+    font-weight: bold;
+    color: #ff6b6b;
+}
+
 .goal-up-footer {
     padding: 10px;
     font-size: 10pt;

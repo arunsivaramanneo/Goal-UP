@@ -13,7 +13,7 @@ from edit_dialog import EditGoalDialog
 from storage import load_tasks, save_tasks, export_to_ics, export_backup, import_backup, load_settings, save_settings
 from summary_widget import GoalPieChartsWidget, GoalTrendWidget, NotificationWidget, TimerWidget, CalendarWidget
 from timeline_widget import TimelineWidget
-from report_dialog import YearlyReportDialog
+from report_dialog import YearlyReportDialog, WeeklyReviewDialog
 from notification_manager import NotificationManager
 from desktop_widget import DesktopWidget
 from datetime import datetime, date
@@ -23,12 +23,28 @@ import random
 class MainWindow(Adw.ApplicationWindow):
     """Main application window."""
 
+    _THEME_SCHEME_MAP = {
+        "system": Adw.ColorScheme.DEFAULT,
+        "light": Adw.ColorScheme.FORCE_LIGHT,
+        "dark": Adw.ColorScheme.FORCE_DARK,
+    }
+    _THEME_ORDER = ("system", "light", "dark")
+    _THEME_UI_MAP = {
+        "system": ("emblem-system-symbolic", "Theme: System (click for Light)"),
+        "light": ("display-brightness-symbolic", "Theme: Light (click for Dark)"),
+        "dark": ("weather-clear-night-symbolic", "Theme: Dark (click for System)"),
+    }
+
     def __init__(self, app: Adw.Application):
         super().__init__(application=app)
 
         # Load settings
         self.settings = load_settings()
-        self.current_theme = self.settings.get("theme", "light")
+        self.current_theme = self.settings.get("theme", "system")
+        if self.current_theme not in self._THEME_SCHEME_MAP:
+            self.current_theme = "system"
+        self._theme_provider = None
+        Adw.StyleManager.get_default().connect("notify::dark", self._on_system_dark_changed)
         
         self.set_title("Goal UP")
         self.set_default_size(1200, 850)
@@ -90,6 +106,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.data_button.set_menu_model(data_menu)
         header.pack_end(self.data_button)
 
+        # Weekly review check-in
+        self.weekly_review_button = Gtk.Button()
+        self.weekly_review_button.set_icon_name("emblem-default-symbolic")
+        self.weekly_review_button.set_tooltip_text("Weekly Review")
+        self.weekly_review_button.connect("clicked", self._on_weekly_review_clicked)
+        header.pack_end(self.weekly_review_button)
+
         # Yearly accomplishment slideshow
         self.report_button = Gtk.Button()
         self.report_button.set_icon_name("media-playback-start-symbolic")
@@ -100,7 +123,6 @@ class MainWindow(Adw.ApplicationWindow):
         # Theme Toggle
         self.theme_button = Gtk.Button()
         self._update_theme_icon()
-        self.theme_button.set_tooltip_text("Toggle Dark/Light Theme")
         self.theme_button.connect("clicked", self._on_theme_toggled)
         header.pack_end(self.theme_button)
 
@@ -128,9 +150,43 @@ class MainWindow(Adw.ApplicationWindow):
         content_horizontal_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         main_box.append(content_horizontal_box)
 
+        # Left Sidebar: Years + Timeline
+        left_sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        content_horizontal_box.append(left_sidebar)
+
+        self._selected_year = date.today().year
+        self._year_rows = {}
+        self._rebuilding_years = False
+
+        year_hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        year_hdr_box.set_margin_top(12)
+        year_hdr_box.set_margin_bottom(4)
+        year_hdr_box.set_margin_start(14)
+        year_hdr_box.set_margin_end(10)
+
+        year_hdr_lbl = Gtk.Label(label="Years")
+        year_hdr_lbl.add_css_class("heading")
+        year_hdr_lbl.set_halign(Gtk.Align.START)
+        year_hdr_lbl.set_hexpand(True)
+        year_hdr_box.append(year_hdr_lbl)
+
+        left_sidebar.append(year_hdr_box)
+
+        self.year_list = Gtk.ListBox()
+        self.year_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.year_list.add_css_class("navigation-sidebar")
+        self.year_list.connect("row-selected", self._on_year_selected)
+        left_sidebar.append(self.year_list)
+
+        year_sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        year_sep.set_margin_top(6)
+        year_sep.set_margin_bottom(4)
+        left_sidebar.append(year_sep)
+
         # Timeline Sidebar
         self.timeline_widget = TimelineWidget()
-        content_horizontal_box.append(self.timeline_widget)
+        self.timeline_widget.set_vexpand(True)
+        left_sidebar.append(self.timeline_widget)
 
         # Separator
         separator = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
@@ -186,6 +242,34 @@ class MainWindow(Adw.ApplicationWindow):
         add_button.connect("clicked", self._on_add_clicked)
         entry_box.append(add_button)
 
+        # Search and Filter bar
+        filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        content_box.append(filter_bar)
+
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Search goals and tasks...")
+        self.search_entry.set_hexpand(True)
+        self.search_entry.connect("search-changed", self._on_search_changed)
+        filter_bar.append(self.search_entry)
+
+        filter_pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        filter_pills.add_css_class("linked")
+        filter_bar.append(filter_pills)
+
+        self._active_filter = "all"
+        self._filter_buttons = {}
+        first_btn = None
+        for key, label in [("all", "All"), ("active", "Active"), ("overdue", "Overdue"), ("archived", "Archived")]:
+            btn = Gtk.ToggleButton(label=label)
+            if first_btn is None:
+                first_btn = btn
+                btn.set_active(True)
+            else:
+                btn.set_group(first_btn)
+            btn.connect("toggled", self._on_filter_toggled, key)
+            filter_pills.append(btn)
+            self._filter_buttons[key] = btn
+
         # Goals list in a preferences group
         self.goals_group = Adw.PreferencesGroup()
         self.goals_group.set_title("Goals")
@@ -203,6 +287,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.empty_label.set_margin_top(24)
         self.empty_label.set_margin_bottom(24)
         content_box.append(self.empty_label)
+
+        # Filter empty state label
+        self.filter_empty_label = Gtk.Label(label="No goals match the current search or filter.")
+        self.filter_empty_label.add_css_class("dim-label")
+        self.filter_empty_label.set_margin_top(16)
+        self.filter_empty_label.set_margin_bottom(16)
+        self.filter_empty_label.set_visible(False)
+        content_box.append(self.filter_empty_label)
 
         # Summary Trend Widget below goals
         self.summary_widget = GoalTrendWidget()
@@ -258,47 +350,61 @@ class MainWindow(Adw.ApplicationWindow):
             self.widget_toggle_button.set_active(True)
             self.desktop_widget.present()
 
-    def _apply_theme(self, theme: str) -> None:
-        """Apply the specified theme."""
-        style_manager = Adw.StyleManager.get_default()
-        
-        # We'll use our own CSS files as requested
-        # First, remove existing providers if any (not strictly necessary for simple app)
-        
-        css_file = "gtk_dark.css" if theme == "dark" else "gtk_light.css"
+    def _sync_theme_css(self, style_manager: Adw.StyleManager) -> None:
+        """Apply or remove custom CSS based on the active dark/light state."""
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+
+        if self._theme_provider is not None:
+            Gtk.StyleContext.remove_provider_for_display(display, self._theme_provider)
+            self._theme_provider = None
+
+        css_file = "gtk_dark.css" if style_manager.get_dark() else "gtk_light.css"
         current_dir = os.path.dirname(os.path.abspath(__file__))
         css_path = os.path.join(current_dir, css_file)
-        
+
         if os.path.exists(css_path):
             provider = Gtk.CssProvider()
             provider.load_from_path(css_path)
             Gtk.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(),
+                display,
                 provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
             )
-            
-            # Also set the libadwaita color scheme to match
-            if theme == "dark":
-                style_manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
-            else:
-                style_manager.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
-        
+            self._theme_provider = provider
+
+    def _on_system_dark_changed(self, style_manager: Adw.StyleManager, _pspec) -> None:
+        """Update CSS when the system dark preference changes in system mode."""
+        if self.current_theme == "system":
+            self._sync_theme_css(style_manager)
+
+    def _apply_theme(self, theme: str) -> None:
+        """Apply the specified theme ('system', 'light', or 'dark')."""
+        if theme not in self._THEME_SCHEME_MAP:
+            theme = "system"
+
+        style_manager = Adw.StyleManager.get_default()
+        style_manager.set_color_scheme(self._THEME_SCHEME_MAP[theme])
+        self._sync_theme_css(style_manager)
+
         self.current_theme = theme
         self.settings["theme"] = theme
         save_settings(self.settings)
         self._update_theme_icon()
 
     def _update_theme_icon(self) -> None:
-        """Update the theme button icon based on current theme."""
-        if self.current_theme == "dark":
-            self.theme_button.set_icon_name("display-brightness-symbolic")
-        else:
-            self.theme_button.set_icon_name("weather-clear-night-symbolic")
+        """Update the theme button icon and tooltip based on current theme."""
+        icon_name, tooltip = self._THEME_UI_MAP.get(
+            self.current_theme, self._THEME_UI_MAP["system"]
+        )
+        self.theme_button.set_icon_name(icon_name)
+        self.theme_button.set_tooltip_text(tooltip)
 
     def _on_theme_toggled(self, button: Gtk.Button) -> None:
-        """Handle theme toggle button click."""
-        new_theme = "light" if self.current_theme == "dark" else "dark"
+        """Cycle theme between system, light, and dark."""
+        idx = self._THEME_ORDER.index(self.current_theme) if self.current_theme in self._THEME_ORDER else 0
+        new_theme = self._THEME_ORDER[(idx + 1) % len(self._THEME_ORDER)]
         self._apply_theme(new_theme)
 
     def _on_widget_toggled(self, button: Gtk.ToggleButton) -> None:
@@ -335,8 +441,176 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_report_clicked(self, button: Gtk.Button) -> None:
         """Show a slideshow of this year's accomplishments."""
-        report = YearlyReportDialog(self._get_goals_data())
+        sel_year = getattr(self, "_selected_year", None) or date.today().year
+        report = YearlyReportDialog(self._get_goals_data(), year=sel_year)
         report.present(self)
+
+    def _on_weekly_review_clicked(self, button: Gtk.Button) -> None:
+        """Show the guided weekly review dialog."""
+        dialog = WeeklyReviewDialog(self._get_goals_data(), on_reschedule=self._on_review_reschedule)
+        dialog.present(self)
+
+    def _on_review_reschedule(self, item_kind: str, goal_id: str, task_id: str, new_date_str: str) -> None:
+        """Apply a 1-click reschedule from the Weekly Review dialog."""
+        row = self.goal_list.get_first_child()
+        while row is not None:
+            if isinstance(row, GoalRow) and row.id == goal_id:
+                if item_kind == "goal":
+                    row._on_quick_reschedule(new_date_str)
+                elif item_kind == "task":
+                    for sub in row._subtask_rows:
+                        if sub.id == task_id:
+                            sub._on_quick_reschedule(new_date_str)
+                            break
+                break
+            row = row.get_next_sibling()
+        self._reorder_goals()
+        self._apply_filters()
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self._apply_filters()
+
+    def _on_filter_toggled(self, button: Gtk.ToggleButton, key: str) -> None:
+        if button.get_active():
+            self._active_filter = key
+            self._apply_filters()
+
+    def _on_year_selected(self, listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+        if getattr(self, "_rebuilding_years", False) or row is None:
+            return
+        year = getattr(row, "_year_value", None)
+        self._selected_year = year
+        if year is None:
+            self.goals_group.set_title("Goals · All Years")
+        else:
+            self.goals_group.set_title(f"Goals · {year}")
+        self._apply_filters()
+        self._update_summary()
+
+    def _rebuild_year_sidebar(self, goals: list) -> None:
+        """Populate the Years list in the left sidebar with current year, next year, and any goal years."""
+        if not hasattr(self, "year_list"):
+            return
+        self._rebuilding_years = True
+        try:
+            child = self.year_list.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self.year_list.remove(child)
+                child = nxt
+
+            curr_year = date.today().year
+            next_year = curr_year + 1
+            counts = {}
+            years_set = {curr_year, next_year}
+            for g in goals:
+                y = g.get("target_year") or curr_year
+                try:
+                    y = int(y)
+                except (TypeError, ValueError):
+                    y = curr_year
+                years_set.add(y)
+                counts[y] = counts.get(y, 0) + 1
+
+            sorted_years = sorted(years_set)
+            row_to_select = None
+
+            for y in sorted_years:
+                row = Gtk.ListBoxRow()
+                row._year_value = y
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                hbox.set_margin_top(4)
+                hbox.set_margin_bottom(4)
+                hbox.set_margin_start(6)
+                hbox.set_margin_end(6)
+
+                suffix = ""
+                if y == curr_year:
+                    suffix = " (Current)"
+                elif y == next_year:
+                    suffix = " (Next Year)"
+
+                lbl = Gtk.Label(label=f"{y}{suffix}")
+                lbl.set_halign(Gtk.Align.START)
+                lbl.set_hexpand(True)
+                hbox.append(lbl)
+
+                cnt_lbl = Gtk.Label(label=str(counts.get(y, 0)))
+                cnt_lbl.add_css_class("caption")
+                cnt_lbl.add_css_class("dim-label")
+                hbox.append(cnt_lbl)
+
+                row.set_child(hbox)
+                self.year_list.append(row)
+                if self._selected_year == y:
+                    row_to_select = row
+
+            all_row = Gtk.ListBoxRow()
+            all_row._year_value = None
+            all_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            all_box.set_margin_top(4)
+            all_box.set_margin_bottom(4)
+            all_box.set_margin_start(6)
+            all_box.set_margin_end(6)
+            all_lbl = Gtk.Label(label="All Years")
+            all_lbl.set_halign(Gtk.Align.START)
+            all_lbl.set_hexpand(True)
+            all_box.append(all_lbl)
+            all_cnt = Gtk.Label(label=str(len(goals)))
+            all_cnt.add_css_class("caption")
+            all_cnt.add_css_class("dim-label")
+            all_box.append(all_cnt)
+            all_row.set_child(all_box)
+            self.year_list.append(all_row)
+            if self._selected_year is None:
+                row_to_select = all_row
+
+            if row_to_select is not None:
+                self.year_list.select_row(row_to_select)
+        finally:
+            self._rebuilding_years = False
+
+    def _apply_filters(self) -> None:
+        """Filter visible GoalRows by selected year, search query, and active status pill."""
+        query = self.search_entry.get_text().strip().lower() if hasattr(self, "search_entry") else ""
+        mode = getattr(self, "_active_filter", "all")
+        sel_year = getattr(self, "_selected_year", None)
+        today_str = date.today().isoformat()
+
+        total_rows = 0
+        visible_rows = 0
+        row = self.goal_list.get_first_child()
+        while row is not None:
+            if isinstance(row, GoalRow):
+                total_rows += 1
+                matches_year = (sel_year is None) or (row.target_year == sel_year)
+                matches_mode = True
+                if mode == "active":
+                    matches_mode = not row.completed
+                elif mode == "archived":
+                    matches_mode = row.completed
+                elif mode == "overdue":
+                    is_goal_overdue = (not row.completed) and bool(row.end_date) and row.end_date < today_str
+                    has_overdue_task = any(
+                        (not t.get("completed")) and bool(t.get("end_date")) and t["end_date"] < today_str
+                        for t in row.get_tasks()
+                    )
+                    matches_mode = is_goal_overdue or has_overdue_task
+
+                matches_query = True
+                if query:
+                    in_goal = query in row.goal_title.lower() or query in row.description.lower()
+                    in_tasks = any(query in t.get("text", "").lower() for t in row.get_tasks())
+                    matches_query = in_goal or in_tasks
+
+                show = matches_year and matches_mode and matches_query
+                row.set_visible(show)
+                if show:
+                    visible_rows += 1
+            row = row.get_next_sibling()
+
+        if hasattr(self, "filter_empty_label"):
+            self.filter_empty_label.set_visible(total_rows > 0 and visible_rows == 0)
 
     def _on_export_ics_clicked(self, action: Gio.SimpleAction, parameter: GLib.Variant = None) -> None:
         """Handle export to ICS button click."""
@@ -460,7 +734,12 @@ class MainWindow(Adw.ApplicationWindow):
                     "completion_date": getattr(row, "_completion_date", ""),
                     "color": row.color,
                     "recurrence": row.recurrence,
-                    "recurrence_days": row.recurrence_days
+                    "recurrence_days": row.recurrence_days,
+                    "goal_type": row.goal_type,
+                    "current_value": row.current_value,
+                    "target_value": row.target_value,
+                    "unit": row.unit,
+                    "target_year": row.target_year
                 })
             row = row.get_next_sibling()
         return goals
@@ -472,16 +751,18 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         current_color = self.color_button.get_rgba().to_string()
-        dialog = EditGoalDialog(text, color=current_color)
+        default_year = getattr(self, "_selected_year", None) or date.today().year
+        dialog = EditGoalDialog(text, color=current_color, target_year=default_year)
         dialog.connect("save", self._on_new_goal_save)
         dialog.present(self)
 
-    def _on_new_goal_save(self, dialog: EditGoalDialog, title: str, description: str, end_date: str, parent_id: str, color: str, end_time: str, completion_date: str) -> None:
+    def _on_new_goal_save(self, dialog: EditGoalDialog, title: str, description: str, end_date: str, parent_id: str, color: str, end_time: str, completion_date: str, goal_type: str, current_value: float, target_value: float, unit: str, target_year: int) -> None:
         """Add a goal created through the quick-add field."""
-        self._add_goal(title, description, False, [], None, end_date=end_date, parent_id=parent_id, color=color, end_time=end_time, recurrence="none", recurrence_days="")
+        self._add_goal(title, description, False, [], None, end_date=end_date, parent_id=parent_id, color=color, end_time=end_time, recurrence="none", recurrence_days="", goal_type=goal_type, current_value=current_value, target_value=target_value, unit=unit, target_year=target_year)
         self.goal_entry.set_text("")
         self._set_random_color()
         self._reorder_goals()
+        self._apply_filters()
         self._save_goals()
         self._update_empty_state()
 
@@ -494,9 +775,9 @@ class MainWindow(Adw.ApplicationWindow):
         rgba.alpha = 1.0
         self.color_button.set_rgba(rgba)
 
-    def _add_goal(self, title: str, description: str, completed: bool, tasks: list, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "") -> None:
+    def _add_goal(self, title: str, description: str, completed: bool, tasks: list, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None) -> None:
         """Add a new goal to the list."""
-        row = GoalRow(title, description, completed, tasks, created_at, end_date, id, parent_id, depth, color=color, end_time=end_time, recurrence=recurrence, recurrence_days=recurrence_days)
+        row = GoalRow(title, description, completed, tasks, created_at, end_date, id, parent_id, depth, color=color, end_time=end_time, recurrence=recurrence, recurrence_days=recurrence_days, goal_type=goal_type, current_value=current_value, target_value=target_value, unit=unit, target_year=target_year)
         row.connect("goal-changed", self._on_goal_changed)
         row.connect("goal-deleted", self._on_goal_deleted)
         row.connect("edit-requested", self._on_edit_requested)
@@ -506,12 +787,14 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_goal_changed(self, row: GoalRow) -> None:
         """Handle goal modification."""
         self._save_goals()
+        self._apply_filters()
 
     def _on_goal_deleted(self, row: GoalRow) -> None:
         """Handle goal deletion."""
         self.goal_list.remove(row)
         self._save_goals()
         self._update_empty_state()
+        self._apply_filters()
 
     def _on_reminder_set(self, row: GoalRow, task_text: str, date_str: str) -> None:
         """Handle reminder-set signal from a goal row."""
@@ -539,14 +822,15 @@ class MainWindow(Adw.ApplicationWindow):
         for g in all_goals:
                 possible_parents.append((g["id"], g["title"]))
 
-        dialog = EditGoalDialog(row.goal_title, row.description, row.end_date, row.parent_id, row.color, possible_parents, row.end_time, getattr(row, "_completion_date", ""))
+        dialog = EditGoalDialog(row.goal_title, row.description, row.end_date, row.parent_id, row.color, possible_parents, row.end_time, getattr(row, "_completion_date", ""), row.goal_type, row.current_value, row.target_value, row.unit, row.target_year)
         dialog.connect("save", self._on_edit_save, row)
         dialog.present(self)
 
-    def _on_edit_save(self, dialog: EditGoalDialog, title: str, description: str, end_date: str, parent_id: str, color: str, end_time: str, completion_date: str, row: GoalRow) -> None:
+    def _on_edit_save(self, dialog: EditGoalDialog, title: str, description: str, end_date: str, parent_id: str, color: str, end_time: str, completion_date: str, goal_type: str, current_value: float, target_value: float, unit: str, target_year: int, row: GoalRow) -> None:
         """Handle save from edit dialog."""
-        row.update_details(title, description, end_date, parent_id, color, end_time, completion_date)
+        row.update_details(title, description, end_date, parent_id, color, end_time, completion_date, goal_type, current_value, target_value, unit, target_year)
         self._reorder_goals()
+        self._apply_filters()
         self._save_goals()
 
     def _load_goals(self) -> None:
@@ -559,9 +843,11 @@ class MainWindow(Adw.ApplicationWindow):
             row = next_row
             
         goals = load_tasks()
+        curr_year = date.today().year
         for goal in goals:
             g_end_date = goal.get("end_date", "")
             g_tasks = goal.get("tasks", [])
+            g_year = goal.get("target_year") or curr_year
             self._add_goal(
                 goal.get("title", goal.get("text", "")),  # Backward compat
                 goal.get("description", ""),
@@ -575,7 +861,12 @@ class MainWindow(Adw.ApplicationWindow):
                 goal.get("color", None),
                 goal.get("end_time", ""),
                 goal.get("recurrence") or "none",
-                goal.get("recurrence_days") or ""
+                goal.get("recurrence_days") or "",
+                goal.get("goal_type") or "checklist",
+                goal.get("current_value", 0.0),
+                goal.get("target_value", 10.0),
+                goal.get("unit", ""),
+                g_year
             )
             if goal.get("completion_date"):
                 row = self.goal_list.get_last_child()
@@ -584,6 +875,8 @@ class MainWindow(Adw.ApplicationWindow):
                     row._update_days_remaining()
         
         self._reorder_goals()
+        self.goals_group.set_title(f"Goals · {self._selected_year}")
+        self._apply_filters()
 
     def _save_goals(self) -> None:
         """Save all goals to storage."""
@@ -604,7 +897,12 @@ class MainWindow(Adw.ApplicationWindow):
                     "completion_date": getattr(row, "_completion_date", ""),
                     "color": row.color,
                     "recurrence": row.recurrence,
-                    "recurrence_days": row.recurrence_days
+                    "recurrence_days": row.recurrence_days,
+                    "goal_type": row.goal_type,
+                    "current_value": row.current_value,
+                    "target_value": row.target_value,
+                    "unit": row.unit,
+                    "target_year": row.target_year
                 })
             row = row.get_next_sibling()
         save_tasks(goals)
@@ -680,30 +978,35 @@ class MainWindow(Adw.ApplicationWindow):
                     "end_date": row.end_date,
                     "completion_date": getattr(row, "_completion_date", ""),
                     "tasks": row.get_tasks(),
-                    "color": row.color
+                    "color": row.color,
+                    "target_year": row.target_year
                 })
             row = row.get_next_sibling()
         self._update_summary_from_list(goals)
 
     def _update_summary_from_list(self, goals: list) -> None:
         """Update the summary widget with the given list of goals."""
-        total_goals = len(goals)
-        completed_goals = sum(1 for g in goals if g.get("completed", False))
+        self._rebuild_year_sidebar(goals)
+        sel_year = getattr(self, "_selected_year", None)
+        view_goals = [g for g in goals if sel_year is None or (g.get("target_year") or date.today().year) == sel_year]
+
+        total_goals = len(view_goals)
+        completed_goals = sum(1 for g in view_goals if g.get("completed", False))
         
         total_tasks = 0
         completed_tasks = 0
         
-        for goal in goals:
+        for goal in view_goals:
             tasks = goal.get("tasks", [])
             total_tasks += len(tasks)
             completed_tasks += sum(1 for t in tasks if t.get("completed", False))
 
-        self.pie_charts_widget.update_data(completed_goals, total_goals, completed_tasks, total_tasks, goals)
-        self.summary_widget.update_data(goals)
-        self.timeline_widget.update_data(goals)
-        self.timer_widget.update_data(goals)
-        self.notification_widget.update_data(goals)
-        self.calendar_widget.update_data(goals)
+        self.pie_charts_widget.update_data(completed_goals, total_goals, completed_tasks, total_tasks, view_goals)
+        self.summary_widget.update_data(view_goals)
+        self.timeline_widget.update_data(view_goals)
+        self.timer_widget.update_data(view_goals)
+        self.notification_widget.update_data(view_goals)
+        self.calendar_widget.update_data(view_goals)
         # Update desktop widget if it exists
         if hasattr(self, "desktop_widget"):
             self.desktop_widget.update_data(goals)

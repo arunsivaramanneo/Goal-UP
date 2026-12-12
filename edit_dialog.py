@@ -15,10 +15,10 @@ class EditGoalDialog(Adw.Dialog):
     __gtype_name__ = "EditGoalDialog"
 
     __gsignals__ = {
-        "save": (GObject.SignalFlags.RUN_FIRST, None, (str, str, str, str, str, str, str)),  # title, description, end_date, parent_id, color, end_time, completion_date
+        "save": (GObject.SignalFlags.RUN_FIRST, None, (str, str, str, str, str, str, str, str, float, float, str, int)),  # title, description, end_date, parent_id, color, end_time, completion_date, goal_type, current_value, target_value, unit, target_year
     }
 
-    def __init__(self, title: str = "", description: str = "", end_date: str = "", parent_id: str = "", color: str = "", possible_parents: list[tuple[str, str]] = None, end_time: str = "", completion_date: str = ""):
+    def __init__(self, title: str = "", description: str = "", end_date: str = "", parent_id: str = "", color: str = "", possible_parents: list[tuple[str, str]] = None, end_time: str = "", completion_date: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None):
         super().__init__()
 
         self._parent_id = parent_id
@@ -26,10 +26,15 @@ class EditGoalDialog(Adw.Dialog):
         self._initial_color = color or "rgb(53,132,228)"
         self._chosen_time = end_time
         self._chosen_completion_date = completion_date
+        self._goal_type = goal_type or "checklist"
+        self._current_value = float(current_value or 0.0)
+        self._target_value = float(target_value or 10.0)
+        self._unit = unit or ""
+        self._target_year = int(target_year) if target_year else date.today().year
 
         self.set_title("Edit Goal")
-        self.set_content_width(400)
-        self.set_content_height(550)
+        self.set_content_width(420)
+        self.set_content_height(620)
 
         # Main layout
         toolbar_view = Adw.ToolbarView()
@@ -52,9 +57,14 @@ class EditGoalDialog(Adw.Dialog):
         toolbar_view.add_top_bar(header)
 
         # Content
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        toolbar_view.set_content(scrolled)
+
         clamp = Adw.Clamp()
         clamp.set_maximum_size(400)
-        toolbar_view.set_content(clamp)
+        scrolled.set_child(clamp)
 
         content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         content_box.set_margin_top(24)
@@ -85,8 +95,20 @@ class EditGoalDialog(Adw.Dialog):
 
         # End date group (Required)
         date_group = Adw.PreferencesGroup()
-        date_group.set_title("End Date (Required)")
+        date_group.set_title("Timeline & Year")
         content_box.append(date_group)
+
+        self.year_row = Adw.ActionRow()
+        self.year_row.set_title("Goal Year")
+        self.year_row.set_subtitle("Year this goal belongs to")
+        self.year_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=self._target_year, lower=2020, upper=2100, step_increment=1)
+        )
+        self.year_spin.set_numeric(True)
+        self.year_spin.set_digits(0)
+        self.year_spin.set_valign(Gtk.Align.CENTER)
+        self.year_row.add_suffix(self.year_spin)
+        date_group.add(self.year_row)
 
         self._chosen_date = end_date
 
@@ -202,6 +224,50 @@ class EditGoalDialog(Adw.Dialog):
             
         self.color_row.add_suffix(self.color_button)
 
+        # Goal Tracking Type group (Checklist vs Numeric Target)
+        tracking_group = Adw.PreferencesGroup()
+        tracking_group.set_title("Progress Tracking")
+        content_box.append(tracking_group)
+
+        self.goal_type_row = Adw.ComboRow()
+        self.goal_type_row.set_title("Tracking Mode")
+        type_model = Gtk.StringList()
+        type_model.append("Task Checklist")
+        type_model.append("Numeric Target")
+        self.goal_type_row.set_model(type_model)
+        self.goal_type_row.set_selected(1 if self._goal_type == "numeric" else 0)
+        self.goal_type_row.connect("notify::selected", self._on_goal_type_changed)
+        tracking_group.add(self.goal_type_row)
+
+        self.current_row = Adw.ActionRow()
+        self.current_row.set_title("Current Progress")
+        self.current_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=self._current_value, lower=0, upper=1000000, step_increment=1)
+        )
+        self.current_spin.set_numeric(True)
+        self.current_spin.set_digits(1 if self._current_value % 1 else 0)
+        self.current_spin.set_valign(Gtk.Align.CENTER)
+        self.current_row.add_suffix(self.current_spin)
+        tracking_group.add(self.current_row)
+
+        self.target_row = Adw.ActionRow()
+        self.target_row.set_title("Target Value")
+        self.target_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=max(1.0, self._target_value), lower=1, upper=1000000, step_increment=1)
+        )
+        self.target_spin.set_numeric(True)
+        self.target_spin.set_digits(1 if self._target_value % 1 else 0)
+        self.target_spin.set_valign(Gtk.Align.CENTER)
+        self.target_row.add_suffix(self.target_spin)
+        tracking_group.add(self.target_row)
+
+        self.unit_row = Adw.EntryRow()
+        self.unit_row.set_title("Unit (optional, e.g. pages, km, workouts)")
+        self.unit_row.set_text(self._unit)
+        tracking_group.add(self.unit_row)
+
+        self._sync_tracking_visibility()
+
     def _on_pick_date_clicked(self, button: Gtk.Button) -> None:
         """Open a calendar popover."""
         print("Pick Date clicked")
@@ -219,6 +285,11 @@ class EditGoalDialog(Adw.Dialog):
                 print(f"Calendar pre-selected: {self._chosen_date}")
             except Exception as e:
                 print(f"Error setting calendar date: {e}")
+        else:
+            sel_year = int(self.year_spin.get_value())
+            if sel_year != date.today().year:
+                gdt = GLib.DateTime.new_local(sel_year, 12, 31, 0, 0, 0)
+                calendar.select_day(gdt)
                 
         calendar.connect("day-selected", self._on_day_selected, self._popover)
         self._popover.set_child(calendar)
@@ -335,6 +406,15 @@ class EditGoalDialog(Adw.Dialog):
         self.time_row.set_subtitle(self._chosen_time)
         popover.popdown()
 
+    def _on_goal_type_changed(self, row: Adw.ComboRow, pspec) -> None:
+        self._sync_tracking_visibility()
+
+    def _sync_tracking_visibility(self) -> None:
+        is_numeric = self.goal_type_row.get_selected() == 1
+        self.current_row.set_visible(is_numeric)
+        self.target_row.set_visible(is_numeric)
+        self.unit_row.set_visible(is_numeric)
+
     def _on_clear_time_clicked(self, button: Gtk.Button) -> None:
         """Clear the chosen time."""
         self._chosen_time = ""
@@ -373,7 +453,12 @@ class EditGoalDialog(Adw.Dialog):
             parent_id = self._possible_parents[parent_idx - 1][0]
         
         color = self.color_button.get_rgba().to_string()
-        self.emit("save", title, description, end_date, parent_id, color, self._chosen_time, self._chosen_completion_date)
+        goal_type = "numeric" if self.goal_type_row.get_selected() == 1 else "checklist"
+        current_val = float(self.current_spin.get_value())
+        target_val = float(self.target_spin.get_value())
+        unit = self.unit_row.get_text().strip()
+        target_year = int(self.year_spin.get_value())
+        self.emit("save", title, description, end_date, parent_id, color, self._chosen_time, self._chosen_completion_date, goal_type, current_val, target_val, unit, target_year)
         self.close()
 
 
@@ -421,9 +506,14 @@ class EditTaskDialog(Adw.Dialog):
         toolbar_view.add_top_bar(header)
 
         # Content
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        toolbar_view.set_content(scrolled)
+
         clamp = Adw.Clamp()
         clamp.set_maximum_size(400)
-        toolbar_view.set_content(clamp)
+        scrolled.set_child(clamp)
 
         content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         content_box.set_margin_top(24)
@@ -444,8 +534,20 @@ class EditTaskDialog(Adw.Dialog):
 
         # End date group (Required)
         date_group = Adw.PreferencesGroup()
-        date_group.set_title("End Date (Required)")
+        date_group.set_title("Timeline & Year")
         content_box.append(date_group)
+
+        self.year_row = Adw.ActionRow()
+        self.year_row.set_title("Goal Year")
+        self.year_row.set_subtitle("Year this goal belongs to")
+        self.year_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=self._target_year, lower=2020, upper=2100, step_increment=1)
+        )
+        self.year_spin.set_numeric(True)
+        self.year_spin.set_digits(0)
+        self.year_spin.set_valign(Gtk.Align.CENTER)
+        self.year_row.add_suffix(self.year_spin)
+        date_group.add(self.year_row)
 
         self._chosen_date = end_date
 
@@ -723,6 +825,15 @@ class EditTaskDialog(Adw.Dialog):
         self._chosen_time = f"{hour:02d}:{minute:02d}"
         self.time_row.set_subtitle(self._chosen_time)
         popover.popdown()
+
+    def _on_goal_type_changed(self, row: Adw.ComboRow, pspec) -> None:
+        self._sync_tracking_visibility()
+
+    def _sync_tracking_visibility(self) -> None:
+        is_numeric = self.goal_type_row.get_selected() == 1
+        self.current_row.set_visible(is_numeric)
+        self.target_row.set_visible(is_numeric)
+        self.unit_row.set_visible(is_numeric)
 
     def _on_clear_time_clicked(self, button: Gtk.Button) -> None:
         """Clear the chosen time."""

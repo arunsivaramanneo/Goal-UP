@@ -1,9 +1,11 @@
 [Desktop Entry]
 Type=Application
-Version=1.5
+Version=1.6
 Name=Goal UP
-Comment=A Simple To Do List application
+Comment=A Goal & Task Tracking application
 Exec=goal-up
 Icon=goal-up
 Terminal=false
 Categories=Utility;GTK;
+StartupWMClass=io.github.arunsivaramanneo.GoalUp
+X-GNOME-UsesNotifications=true

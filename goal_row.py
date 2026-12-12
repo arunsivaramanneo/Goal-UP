@@ -13,6 +13,51 @@ from edit_dialog import EditTaskDialog
 from datetime import datetime, date, timedelta
 
 
+def _format_num(val: float) -> str:
+    """Format a float cleanly as an integer when it has no fractional part."""
+    return str(int(val)) if float(val).is_integer() else f"{val:.1f}"
+
+
+def _build_reschedule_button(on_pick_date) -> Gtk.MenuButton:
+    """Build a compact MenuButton with Today / Tomorrow / Next Week presets."""
+    btn = Gtk.MenuButton()
+    btn.set_icon_name("x-office-calendar-symbolic")
+    btn.set_tooltip_text("Reschedule overdue item")
+    btn.set_valign(Gtk.Align.CENTER)
+    btn.add_css_class("flat")
+    btn.add_css_class("circular")
+    btn.add_css_class("warning")
+
+    popover = Gtk.Popover()
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    box.set_margin_top(6)
+    box.set_margin_bottom(6)
+    box.set_margin_start(6)
+    box.set_margin_end(6)
+
+    hdr = Gtk.Label(label="Reschedule to:")
+    hdr.add_css_class("caption")
+    hdr.add_css_class("dim-label")
+    hdr.set_halign(Gtk.Align.START)
+    hdr.set_margin_start(4)
+    box.append(hdr)
+
+    for label, days_offset in [("Today", 0), ("Tomorrow", 1), ("Next Week (+7d)", 7)]:
+        item_btn = Gtk.Button(label=label)
+        item_btn.add_css_class("flat")
+        item_btn.set_halign(Gtk.Align.FILL)
+        def _clicked(_b, offset=days_offset, pop=popover):
+            pop.popdown()
+            on_pick_date((date.today() + timedelta(days=offset)).isoformat())
+        item_btn.connect("clicked", _clicked)
+        box.append(item_btn)
+
+    popover.set_child(box)
+    btn.set_popover(popover)
+    btn.set_visible(False)
+    return btn
+
+
 class SubTaskRow(Adw.ActionRow):
     """A row widget representing a sub-task within a goal."""
 
@@ -61,6 +106,11 @@ class SubTaskRow(Adw.ActionRow):
         # Action buttons box
         actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         self.add_suffix(actions_box)
+
+        # Quick reschedule button (visible when overdue)
+        self.reschedule_button = _build_reschedule_button(self._on_quick_reschedule)
+        actions_box.append(self.reschedule_button)
+        self._update_days_remaining()
 
         # Edit button
         edit_button = Gtk.Button()
@@ -130,6 +180,15 @@ class SubTaskRow(Adw.ActionRow):
     def depth(self, value: int) -> None:
         self._depth = value
         self.set_margin_start(value * 24)
+
+    def _on_quick_reschedule(self, new_date_str: str) -> None:
+        """Reschedule this task to a new date."""
+        self._end_date = new_date_str
+        self._update_days_remaining()
+        self.emit("task-changed", self._text)
+        parent_goal = self._get_parent_goal()
+        if parent_goal:
+            parent_goal.reorder_tasks()
 
     def _on_check_toggled(self, button: Gtk.CheckButton) -> None:
         self._completed = button.get_active()
@@ -261,12 +320,17 @@ class SubTaskRow(Adw.ActionRow):
         """Update the days remaining label based on end date and completion status."""
         if not self._end_date and not self._completed:
             self.remaining_label.set_label("")
+            if hasattr(self, "reschedule_button"):
+                self.reschedule_button.set_visible(False)
             return
 
         if not self._end_date:
             self.remaining_label.set_label("")
+            if hasattr(self, "reschedule_button"):
+                self.reschedule_button.set_visible(False)
             return
 
+        is_overdue = False
         try:
             end_date = datetime.strptime(self._end_date, "%Y-%m-%d").date()
             today = date.today()
@@ -275,6 +339,7 @@ class SubTaskRow(Adw.ActionRow):
             if days < 0:
                 self.remaining_label.set_label(f"Overdue by {abs(days)}d")
                 self.remaining_label.add_css_class("error")
+                is_overdue = not self._completed
             else:
                 self.remaining_label.set_label(f"{days}d left")
                 self.remaining_label.remove_css_class("error")
@@ -289,6 +354,10 @@ class SubTaskRow(Adw.ActionRow):
             else:
                 self.remaining_label.set_label("Completed")
             self.remaining_label.remove_css_class("error")
+            is_overdue = False
+
+        if hasattr(self, "reschedule_button"):
+            self.reschedule_button.set_visible(is_overdue)
 
 
 class GoalRow(Adw.ExpanderRow):
@@ -303,7 +372,7 @@ class GoalRow(Adw.ExpanderRow):
         "reminder-set": (GObject.SignalFlags.RUN_FIRST, None, (str, str)), # task_text, date
     }
 
-    def __init__(self, title: str, description: str = "", completed: bool = False, tasks: list = None, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = ""):
+    def __init__(self, title: str, description: str = "", completed: bool = False, tasks: list = None, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None):
         super().__init__()
 
         self._id = id or uuid.uuid4().hex
@@ -321,6 +390,11 @@ class GoalRow(Adw.ExpanderRow):
         self._color = color or "rgb(53,132,228)" # Default blue
         self._recurrence = recurrence or "none"
         self._recurrence_days = recurrence_days or ""
+        self._goal_type = goal_type or "checklist"
+        self._current_value = float(current_value or 0.0)
+        self._target_value = max(1.0, float(target_value or 10.0))
+        self._unit = unit or ""
+        self._target_year = int(target_year) if target_year else date.today().year
 
         self.set_title(title)
         if description:
@@ -422,8 +496,39 @@ class GoalRow(Adw.ExpanderRow):
         self._update_progress()
 
         # Action buttons box at the very end
-        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self.add_suffix(actions_box)
+
+        # Nudge badge (Needs Breakdown / Stalled)
+        self.nudge_label = Gtk.Label(label="")
+        self.nudge_label.add_css_class("caption")
+        self.nudge_label.add_css_class("warning")
+        self.nudge_label.set_valign(Gtk.Align.CENTER)
+        self.nudge_label.set_margin_end(6)
+        self.nudge_label.set_visible(False)
+        actions_box.append(self.nudge_label)
+
+        # Numeric quick -1 / +1 buttons (only visible for numeric goals)
+        self.dec_button = Gtk.Button(label="-1")
+        self.dec_button.set_valign(Gtk.Align.CENTER)
+        self.dec_button.add_css_class("flat")
+        self.dec_button.add_css_class("circular")
+        self.dec_button.set_tooltip_text("Decrease progress by 1")
+        self.dec_button.connect("clicked", lambda _b: self._adjust_numeric(-1))
+        actions_box.append(self.dec_button)
+
+        self.inc_button = Gtk.Button(label="+1")
+        self.inc_button.set_valign(Gtk.Align.CENTER)
+        self.inc_button.add_css_class("flat")
+        self.inc_button.add_css_class("circular")
+        self.inc_button.add_css_class("accent")
+        self.inc_button.set_tooltip_text("Increase progress by 1")
+        self.inc_button.connect("clicked", lambda _b: self._adjust_numeric(1))
+        actions_box.append(self.inc_button)
+
+        # Quick reschedule button (visible when overdue)
+        self.reschedule_button = _build_reschedule_button(self._on_quick_reschedule)
+        actions_box.append(self.reschedule_button)
 
         # Edit button
         edit_button = Gtk.Button()
@@ -442,6 +547,11 @@ class GoalRow(Adw.ExpanderRow):
         delete_button.add_css_class("circular")
         delete_button.connect("clicked", self._on_delete_clicked)
         actions_box.append(delete_button)
+
+        self._sync_numeric_controls()
+        self._update_days_remaining()
+        self._update_progress()
+        self._update_nudge_badge()
 
     @property
     def goal_title(self) -> str:
@@ -496,6 +606,26 @@ class GoalRow(Adw.ExpanderRow):
     def recurrence_days(self) -> str:
         return self._recurrence_days
 
+    @property
+    def goal_type(self) -> str:
+        return self._goal_type
+
+    @property
+    def current_value(self) -> float:
+        return self._current_value
+
+    @property
+    def target_value(self) -> float:
+        return self._target_value
+
+    @property
+    def unit(self) -> str:
+        return self._unit
+
+    @property
+    def target_year(self) -> int:
+        return self._target_year
+
     def get_tasks(self) -> list:
         """Get all sub-tasks as list of dicts."""
         tasks = []
@@ -526,14 +656,20 @@ class GoalRow(Adw.ExpanderRow):
     def color(self) -> str:
         return self._color
 
-    def update_details(self, title: str, description: str, end_date: str = "", parent_id: str = "", color: str = None, end_time: str = "", completion_date: str = "") -> None:
-        """Update goal details including completion date."""
+    def update_details(self, title: str, description: str, end_date: str = "", parent_id: str = "", color: str = None, end_time: str = "", completion_date: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None) -> None:
+        """Update goal details including completion date, numeric target, and year."""
         self._title = title
         self._description = description
         self._end_date = end_date
         self._end_time = end_time
         self._parent_id = parent_id
         self._completion_date = completion_date
+        self._goal_type = goal_type or "checklist"
+        self._current_value = float(current_value or 0.0)
+        self._target_value = max(1.0, float(target_value or 10.0))
+        self._unit = unit or ""
+        if target_year is not None:
+            self._target_year = int(target_year)
         self._extend_end_date_to_tasks()
         
         if self._completion_date and not self._completed:
@@ -548,7 +684,10 @@ class GoalRow(Adw.ExpanderRow):
             self.color_indicator.queue_draw()
             
         self.set_title(title)
+        self._sync_numeric_controls()
         self._update_days_remaining()
+        self._update_progress()
+        self._update_nudge_badge()
         self._update_subtitle()
         self.emit("goal-changed")
 
@@ -670,6 +809,7 @@ class GoalRow(Adw.ExpanderRow):
             
         self._update_progress()
         self._check_auto_complete()
+        self._update_nudge_badge()
         self.emit("goal-changed")
 
     def _check_auto_complete(self) -> None:
@@ -784,6 +924,7 @@ class GoalRow(Adw.ExpanderRow):
         self._extend_end_date_to_tasks()
         self.reorder_tasks()
         self._update_progress()
+        self._update_nudge_badge()
         self.emit("goal-changed")
 
     def _extend_end_date_to_tasks(self) -> None:
@@ -816,7 +957,92 @@ class GoalRow(Adw.ExpanderRow):
             self._subtask_rows.remove(row)
         self.remove(row)
         self._update_progress()
+        self._update_nudge_badge()
         self.emit("goal-changed")
+
+    def _sync_numeric_controls(self) -> None:
+        """Show -1/+1 controls only for numeric target goals."""
+        is_num = self._goal_type == "numeric"
+        if hasattr(self, "dec_button"):
+            self.dec_button.set_visible(is_num)
+        if hasattr(self, "inc_button"):
+            self.inc_button.set_visible(is_num)
+
+    def _adjust_numeric(self, delta: float) -> None:
+        """Increment or decrement numeric goal progress."""
+        if self._goal_type != "numeric":
+            return
+        new_val = max(0.0, self._current_value + delta)
+        self._current_value = new_val
+        if self._current_value >= self._target_value and not self._completed:
+            self._completed = True
+            self._completion_date = date.today().isoformat()
+            self.check_button.handler_block_by_func(self._on_check_toggled)
+            self.check_button.set_active(True)
+            self.check_button.handler_unblock_by_func(self._on_check_toggled)
+            self._update_style()
+            self._update_days_remaining()
+        elif self._current_value < self._target_value and self._completed:
+            self._completed = False
+            self._completion_date = ""
+            self.check_button.handler_block_by_func(self._on_check_toggled)
+            self.check_button.set_active(False)
+            self.check_button.handler_unblock_by_func(self._on_check_toggled)
+            self._update_style()
+            self._update_days_remaining()
+        self._update_progress()
+        self._update_nudge_badge()
+        self.emit("goal-changed")
+
+    def _on_quick_reschedule(self, new_date_str: str) -> None:
+        """Reschedule this goal to a new date."""
+        self._end_date = new_date_str
+        self._update_days_remaining()
+        self.emit("goal-changed")
+
+    def needs_breakdown(self) -> bool:
+        """Return True if active checklist goal has no tasks."""
+        return not self._completed and self._goal_type == "checklist" and len(self._subtask_rows) == 0
+
+    def is_stalled(self, days_threshold: int = 14) -> bool:
+        """Return True if active checklist goal has tasks but no activity in 14+ days."""
+        if self._completed or self._goal_type != "checklist" or len(self._subtask_rows) == 0:
+            return False
+        today = date.today()
+        recent_dates = []
+        for row in self._subtask_rows:
+            if row.completed and getattr(row, "_completion_date", ""):
+                try:
+                    recent_dates.append(datetime.strptime(row._completion_date[:10], "%Y-%m-%d").date())
+                except (ValueError, TypeError):
+                    pass
+            elif row.created_at:
+                try:
+                    recent_dates.append(datetime.fromisoformat(row.created_at).date())
+                except (ValueError, TypeError):
+                    pass
+        if not recent_dates:
+            try:
+                created_d = datetime.fromisoformat(self._created_at).date()
+                return (today - created_d).days >= days_threshold
+            except (ValueError, TypeError):
+                return False
+        return (today - max(recent_dates)).days >= days_threshold
+
+    def _update_nudge_badge(self) -> None:
+        """Show a subtle coaching nudge when a goal needs breakdown or is stalled."""
+        if not hasattr(self, "nudge_label"):
+            return
+        if self.needs_breakdown():
+            self.nudge_label.set_label("Needs Breakdown")
+            self.nudge_label.set_tooltip_text("Add at least one small next action to get started")
+            self.nudge_label.set_visible(True)
+        elif self.is_stalled():
+            self.nudge_label.set_label("Stalled 14d+")
+            self.nudge_label.set_tooltip_text("No task activity in the last 14 days")
+            self.nudge_label.set_visible(True)
+        else:
+            self.nudge_label.set_visible(False)
 
     def _on_check_toggled(self, button: Gtk.CheckButton) -> None:
         self._completed = button.get_active()
@@ -825,6 +1051,8 @@ class GoalRow(Adw.ExpanderRow):
         else:
             self._completion_date = ""
         self._update_style()
+        self._update_days_remaining()
+        self._update_nudge_badge()
         self.emit("goal-changed")
 
     def _on_edit_clicked(self, button: Gtk.Button) -> None:
@@ -862,11 +1090,21 @@ class GoalRow(Adw.ExpanderRow):
             self.remove_css_class("dim-label")
 
     def _update_progress(self) -> None:
-        """Update the percentage completion label based on sub-tasks."""
+        """Update the percentage completion label based on sub-tasks or numeric target."""
+        if self._goal_type == "numeric":
+            target = max(1.0, self._target_value)
+            percentage = min(100, int((self._current_value / target) * 100))
+            unit_suffix = f" {self._unit}" if self._unit else ""
+            self.progress_label.set_label(f"{percentage}%")
+            self.count_label.set_label(f"{_format_num(self._current_value)}/{_format_num(target)}{unit_suffix}")
+            self._update_subtitle()
+            return
+
         tasks = self.get_tasks()
         if not tasks:
             self.progress_label.set_label("0%")
             self.count_label.set_label("0/0")
+            self._update_subtitle()
             return
         
         completed_count = sum(1 for t in tasks if t.get("completed", False))
@@ -884,7 +1122,10 @@ class GoalRow(Adw.ExpanderRow):
         
         details = []
         details.append(f"<b>Progress:</b> {self.progress_label.get_label()}")
-        details.append(f"<b>Tasks:</b> {self.count_label.get_label()}")
+        if self._goal_type == "numeric":
+            details.append(f"<b>Target:</b> {self.count_label.get_label()}")
+        else:
+            details.append(f"<b>Tasks:</b> {self.count_label.get_label()}")
         details.append(f"<b>Age:</b> {self.days_label.get_label()}")
         
         status = self.remaining_label.get_label()
@@ -913,12 +1154,19 @@ class GoalRow(Adw.ExpanderRow):
             else:
                 self.remaining_label.set_label("Completed")
             self.remaining_label.remove_css_class("error")
+            if hasattr(self, "reschedule_button"):
+                self.reschedule_button.set_visible(False)
+            self._update_subtitle()
             return
 
         if not self._end_date:
             self.remaining_label.set_label("")
+            if hasattr(self, "reschedule_button"):
+                self.reschedule_button.set_visible(False)
+            self._update_subtitle()
             return
 
+        is_overdue = False
         try:
             end_date = datetime.strptime(self._end_date, "%Y-%m-%d").date()
             today = date.today()
@@ -927,18 +1175,15 @@ class GoalRow(Adw.ExpanderRow):
             if days < 0:
                 self.remaining_label.set_label(f"Overdue by {abs(days)}d")
                 self.remaining_label.add_css_class("error")
+                is_overdue = True
             else:
                 self.remaining_label.set_label(f"{days}d left")
                 self.remaining_label.remove_css_class("error")
                 
         except (ValueError, TypeError):
             self.remaining_label.set_label("")
-        
-        if self._completed:
-            if self._completion_date:
-                self.remaining_label.set_label(f"Completed on {self._completion_date}")
-            else:
-                self.remaining_label.set_label("Completed")
-            self.remaining_label.remove_css_class("error")
+
+        if hasattr(self, "reschedule_button"):
+            self.reschedule_button.set_visible(is_overdue)
         
         self._update_subtitle()

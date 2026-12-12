@@ -22,7 +22,7 @@ def get_settings_path() -> Path:
 def load_settings() -> dict:
     """Load settings from the JSON file."""
     path = get_settings_path()
-    default_settings = {"theme": "light", "widget_visible": False}
+    default_settings = {"theme": "system", "widget_visible": False}
     
     if not path.exists():
         return default_settings
@@ -32,7 +32,7 @@ def load_settings() -> dict:
             settings = json.load(f)
             # Ensure default theme if missing
             if "theme" not in settings:
-                settings["theme"] = "light"
+                settings["theme"] = "system"
             if "widget_visible" not in settings:
                 settings["widget_visible"] = False
             return settings

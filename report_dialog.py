@@ -1,7 +1,7 @@
 """Yearly accomplishment slideshow for Goal UP."""
 
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import gi
 
@@ -218,3 +218,229 @@ class YearlyReportDialog(Adw.Dialog):
             GLib.source_remove(self._play_source)
             self._play_source = None
         super().close()
+
+
+def build_weekly_review(goals: list[dict]) -> dict:
+    """Summarize the last 7 days, overdue items, stalled goals, and next 7 days."""
+    today = date.today()
+    week_ago = today - timedelta(days=6)
+    week_ahead = today + timedelta(days=7)
+    stalled_cutoff = today - timedelta(days=14)
+
+    wins = []
+    overdue = []
+    stalled = []
+    upcoming = []
+
+    for goal in goals:
+        g_id = goal.get("id", "")
+        g_title = goal.get("title", goal.get("text", "Untitled"))
+        g_completed = goal.get("completed", False)
+        g_type = goal.get("goal_type", "checklist")
+        tasks = goal.get("tasks", [])
+
+        if g_completed:
+            cd = _parse_date(goal.get("completion_date", ""))
+            if cd and week_ago <= cd <= today:
+                wins.append({"title": g_title, "kind": "Goal completed", "date": cd})
+        else:
+            ed = _parse_date(goal.get("end_date", ""))
+            if ed:
+                if ed < today:
+                    overdue.append({
+                        "item_kind": "goal",
+                        "goal_id": g_id,
+                        "task_id": "",
+                        "title": g_title,
+                        "subtitle": f"Goal · Due {ed.isoformat()}",
+                        "days_overdue": (today - ed).days,
+                    })
+                elif ed <= week_ahead:
+                    upcoming.append({"title": g_title, "kind": "Goal", "date": ed})
+
+            if g_type == "checklist":
+                if len(tasks) == 0:
+                    stalled.append({"title": g_title, "reason": "Needs breakdown (0 tasks)"})
+                else:
+                    recent_dates = []
+                    for t in tasks:
+                        if t.get("completed"):
+                            tcd = _parse_date(t.get("completion_date", ""))
+                            if tcd:
+                                recent_dates.append(tcd)
+                        else:
+                            tcr = _parse_date(t.get("created_at", ""))
+                            if tcr:
+                                recent_dates.append(tcr)
+                    if not recent_dates:
+                        gcr = _parse_date(goal.get("created_at", ""))
+                        if gcr and gcr <= stalled_cutoff:
+                            stalled.append({"title": g_title, "reason": "No task activity in 14+ days"})
+                    elif max(recent_dates) <= stalled_cutoff:
+                        stalled.append({"title": g_title, "reason": "No task activity in 14+ days"})
+
+        for task in tasks:
+            t_id = task.get("id", "")
+            t_text = task.get("text", "Untitled task")
+            if task.get("completed"):
+                tcd = _parse_date(task.get("completion_date", ""))
+                if tcd and week_ago <= tcd <= today:
+                    wins.append({"title": t_text, "kind": f"Task · {g_title}", "date": tcd})
+            else:
+                ted = _parse_date(task.get("end_date", ""))
+                if ted:
+                    if ted < today:
+                        overdue.append({
+                            "item_kind": "task",
+                            "goal_id": g_id,
+                            "task_id": t_id,
+                            "title": t_text,
+                            "subtitle": f"{g_title} · Due {ted.isoformat()}",
+                            "days_overdue": (today - ted).days,
+                        })
+                    elif ted <= week_ahead:
+                        upcoming.append({"title": t_text, "kind": f"Task · {g_title}", "date": ted})
+
+    wins.sort(key=lambda x: x["date"], reverse=True)
+    overdue.sort(key=lambda x: x["days_overdue"], reverse=True)
+    upcoming.sort(key=lambda x: x["date"])
+
+    return {
+        "wins": wins,
+        "overdue": overdue,
+        "stalled": stalled,
+        "upcoming": upcoming,
+    }
+
+
+class WeeklyReviewDialog(Adw.Dialog):
+    """Guided weekly check-in dialog for wins, overdue rescheduling, and focus."""
+
+    def __init__(self, goals: list[dict], on_reschedule=None):
+        super().__init__()
+        self._on_reschedule = on_reschedule
+        self._review = build_weekly_review(goals)
+
+        self.set_title("Weekly Review")
+        self.set_content_width(620)
+        self.set_content_height(600)
+
+        toolbar = Adw.ToolbarView()
+        self.set_child(toolbar)
+
+        header = Adw.HeaderBar()
+        toolbar.add_top_bar(header)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        toolbar.set_content(scrolled)
+
+        clamp = Adw.Clamp()
+        clamp.set_maximum_size(560)
+        scrolled.set_child(clamp)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        content.set_margin_top(20)
+        content.set_margin_bottom(24)
+        content.set_margin_start(16)
+        content.set_margin_end(16)
+        clamp.set_child(content)
+
+        # 1. Wins this week
+        wins_group = Adw.PreferencesGroup()
+        wins = self._review["wins"]
+        wins_group.set_title(f"This Week's Wins ({len(wins)})")
+        wins_group.set_description("Completed goals and tasks in the last 7 days")
+        content.append(wins_group)
+
+        if not wins:
+            r = Adw.ActionRow()
+            r.set_title("No completions logged in the last 7 days")
+            r.set_subtitle("Pick one small task below to build momentum today.")
+            r.add_css_class("dim-label")
+            wins_group.add(r)
+        else:
+            for item in wins[:10]:
+                r = Adw.ActionRow()
+                r.set_title(item["title"])
+                r.set_subtitle(f"{item['kind']} · {item['date'].strftime('%a %b %d')}")
+                ico = Gtk.Image.new_from_icon_name("emblem-ok-symbolic")
+                ico.add_css_class("success")
+                r.add_prefix(ico)
+                wins_group.add(r)
+
+        # 2. Overdue items with 1-click reschedule
+        overdue_group = Adw.PreferencesGroup()
+        overdue = self._review["overdue"]
+        overdue_group.set_title(f"Overdue Items ({len(overdue)})")
+        overdue_group.set_description("Reschedule cleanly instead of carrying guilt")
+        content.append(overdue_group)
+
+        if not overdue:
+            r = Adw.ActionRow()
+            r.set_title("Nothing overdue!")
+            r.add_css_class("success")
+            overdue_group.add(r)
+        else:
+            for item in overdue:
+                r = Adw.ActionRow()
+                r.set_title(item["title"])
+                r.set_subtitle(f"{item['subtitle']} ({item['days_overdue']}d overdue)")
+
+                btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                btn_box.set_valign(Gtk.Align.CENTER)
+                for label, offset in [("Today", 0), ("Tomorrow", 1), ("+7d", 7)]:
+                    b = Gtk.Button(label=label)
+                    b.add_css_class("flat")
+                    b.connect("clicked", self._handle_reschedule_click, item, offset, r, overdue_group)
+                    btn_box.append(b)
+                r.add_suffix(btn_box)
+                overdue_group.add(r)
+
+        # 3. Stalled / Needs Breakdown
+        stalled_group = Adw.PreferencesGroup()
+        stalled = self._review["stalled"]
+        stalled_group.set_title(f"Needs Attention ({len(stalled)})")
+        stalled_group.set_description("Goals without next actions or recent progress")
+        content.append(stalled_group)
+
+        if not stalled:
+            r = Adw.ActionRow()
+            r.set_title("All active goals have clear momentum")
+            r.add_css_class("dim-label")
+            stalled_group.add(r)
+        else:
+            for item in stalled:
+                r = Adw.ActionRow()
+                r.set_title(item["title"])
+                r.set_subtitle(item["reason"])
+                ico = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+                ico.add_css_class("warning")
+                r.add_prefix(ico)
+                stalled_group.add(r)
+
+        # 4. Upcoming Next 7 Days
+        upcoming_group = Adw.PreferencesGroup()
+        upcoming = self._review["upcoming"]
+        upcoming_group.set_title(f"Next 7 Days ({len(upcoming)})")
+        upcoming_group.set_description("Upcoming deadlines for the week ahead")
+        content.append(upcoming_group)
+
+        if not upcoming:
+            r = Adw.ActionRow()
+            r.set_title("No deadlines in the next 7 days")
+            r.add_css_class("dim-label")
+            upcoming_group.add(r)
+        else:
+            for item in upcoming[:12]:
+                r = Adw.ActionRow()
+                r.set_title(item["title"])
+                r.set_subtitle(f"{item['kind']} · Due {item['date'].strftime('%a %b %d')}")
+                upcoming_group.add(r)
+
+    def _handle_reschedule_click(self, button: Gtk.Button, item: dict, offset: int, row: Adw.ActionRow, group: Adw.PreferencesGroup) -> None:
+        new_date_str = (date.today() + timedelta(days=offset)).isoformat()
+        if self._on_reschedule:
+            self._on_reschedule(item["item_kind"], item["goal_id"], item["task_id"], new_date_str)
+        group.remove(row)
