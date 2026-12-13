@@ -95,7 +95,7 @@ class EditGoalDialog(Adw.Dialog):
 
         # End date group (Required)
         date_group = Adw.PreferencesGroup()
-        date_group.set_title("Timeline & Year")
+        date_group.set_title("Timeline &amp; Year")
         content_box.append(date_group)
 
         self.year_row = Adw.ActionRow()
@@ -427,7 +427,7 @@ class EditGoalDialog(Adw.Dialog):
         end_date = self._chosen_date
 
         if not title:
-            dialog = Adw.MessageDialog(
+            dialog = Adw.AlertDialog(
                 heading="Missing Title",
                 body="Please enter a title for the goal."
             )
@@ -437,7 +437,7 @@ class EditGoalDialog(Adw.Dialog):
             return
 
         if not end_date:
-            dialog = Adw.MessageDialog(
+            dialog = Adw.AlertDialog(
                 heading="Missing End Date",
                 body="Goals without an end date will remain Dreams"
             )
@@ -447,7 +447,7 @@ class EditGoalDialog(Adw.Dialog):
             return
 
         parent_idx = self.parent_row.get_selected()
-        if parent_idx == 0:
+        if parent_idx == 0 or parent_idx > len(self._possible_parents):
             parent_id = ""
         else:
             parent_id = self._possible_parents[parent_idx - 1][0]
@@ -534,20 +534,8 @@ class EditTaskDialog(Adw.Dialog):
 
         # End date group (Required)
         date_group = Adw.PreferencesGroup()
-        date_group.set_title("Timeline & Year")
+        date_group.set_title("End Date (Required)")
         content_box.append(date_group)
-
-        self.year_row = Adw.ActionRow()
-        self.year_row.set_title("Goal Year")
-        self.year_row.set_subtitle("Year this goal belongs to")
-        self.year_spin = Gtk.SpinButton(
-            adjustment=Gtk.Adjustment(value=self._target_year, lower=2020, upper=2100, step_increment=1)
-        )
-        self.year_spin.set_numeric(True)
-        self.year_spin.set_digits(0)
-        self.year_spin.set_valign(Gtk.Align.CENTER)
-        self.year_row.add_suffix(self.year_spin)
-        date_group.add(self.year_row)
 
         self._chosen_date = end_date
 
@@ -826,15 +814,6 @@ class EditTaskDialog(Adw.Dialog):
         self.time_row.set_subtitle(self._chosen_time)
         popover.popdown()
 
-    def _on_goal_type_changed(self, row: Adw.ComboRow, pspec) -> None:
-        self._sync_tracking_visibility()
-
-    def _sync_tracking_visibility(self) -> None:
-        is_numeric = self.goal_type_row.get_selected() == 1
-        self.current_row.set_visible(is_numeric)
-        self.target_row.set_visible(is_numeric)
-        self.unit_row.set_visible(is_numeric)
-
     def _on_clear_time_clicked(self, button: Gtk.Button) -> None:
         """Clear the chosen time."""
         self._chosen_time = ""
@@ -846,7 +825,7 @@ class EditTaskDialog(Adw.Dialog):
         end_date = self._chosen_date
 
         if not text:
-            dialog = Adw.MessageDialog(
+            dialog = Adw.AlertDialog(
                 heading="Missing Description",
                 body="Please enter a description for the task."
             )
@@ -856,7 +835,7 @@ class EditTaskDialog(Adw.Dialog):
             return
 
         if not end_date:
-            dialog = Adw.MessageDialog(
+            dialog = Adw.AlertDialog(
                 heading="Missing End Date",
                 body="Goals without an end date will remain Dreams"
             )
@@ -866,7 +845,7 @@ class EditTaskDialog(Adw.Dialog):
             return
         
         parent_idx = self.parent_row.get_selected()
-        if parent_idx == 0:
+        if parent_idx == 0 or parent_idx > len(self._possible_parents):
             parent_id = ""
         else:
             parent_id = self._possible_parents[parent_idx - 1][0]

@@ -8,7 +8,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk
+import cairo
 
 
 MONTH_NAMES = (
@@ -96,8 +97,9 @@ class YearlyReportDialog(Adw.Dialog):
         self._play_source = None
 
         self.set_title("Year in Review")
-        self.set_content_width(680)
-        self.set_content_height(560)
+        self.set_content_width(720)
+        self.set_content_height(620)
+        self.connect("closed", self._on_closed)
 
         toolbar = Adw.ToolbarView()
         self.set_child(toolbar)
@@ -107,8 +109,12 @@ class YearlyReportDialog(Adw.Dialog):
         header.set_show_end_title_buttons(True)
         toolbar.add_top_bar(header)
 
-        self._play_button = Gtk.ToggleButton(label="Play")
-        self._play_button.set_icon_name("media-playback-start-symbolic")
+        self._play_content = Adw.ButtonContent(
+            icon_name="media-playback-start-symbolic",
+            label="Play",
+        )
+        self._play_button = Gtk.ToggleButton()
+        self._play_button.set_child(self._play_content)
         self._play_button.set_tooltip_text("Play slideshow automatically")
         self._play_button.connect("toggled", self._on_play_toggled)
         header.pack_end(self._play_button)
@@ -117,43 +123,75 @@ class YearlyReportDialog(Adw.Dialog):
         self._slide_label.add_css_class("dim-label")
         header.set_title_widget(self._slide_label)
 
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        content.set_margin_top(28)
-        content.set_margin_bottom(24)
-        content.set_margin_start(32)
-        content.set_margin_end(32)
-        toolbar.set_content(content)
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        toolbar.set_content(main_box)
+
+        slide_header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        slide_header.set_margin_top(20)
+        slide_header.set_margin_bottom(12)
+        slide_header.set_margin_start(28)
+        slide_header.set_margin_end(28)
+        main_box.append(slide_header)
 
         self._accent = Gtk.Label()
         self._accent.add_css_class("title-1")
         self._accent.set_halign(Gtk.Align.CENTER)
-        content.append(self._accent)
+        slide_header.append(self._accent)
 
         self._headline = Gtk.Label()
         self._headline.add_css_class("title-2")
         self._headline.set_wrap(True)
         self._headline.set_justify(Gtk.Justification.CENTER)
-        content.append(self._headline)
+        slide_header.append(self._headline)
+
+        self._scrolled = Gtk.ScrolledWindow()
+        self._scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._scrolled.set_vexpand(True)
+        main_box.append(self._scrolled)
+
+        clamp = Adw.Clamp()
+        clamp.set_maximum_size(580)
+        clamp.set_tightening_threshold(420)
+        self._scrolled.set_child(clamp)
+
+        self._body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self._body_box.set_margin_top(8)
+        self._body_box.set_margin_bottom(24)
+        self._body_box.set_margin_start(24)
+        self._body_box.set_margin_end(24)
+        clamp.set_child(self._body_box)
 
         self._details = Gtk.Label()
         self._details.add_css_class("body")
+        self._details.add_css_class("dim-label")
         self._details.set_wrap(True)
         self._details.set_justify(Gtk.Justification.CENTER)
-        self._details.set_vexpand(True)
-        self._details.set_valign(Gtk.Align.CENTER)
-        content.append(self._details)
+        self._body_box.append(self._details)
+
+        self._entries_list = Gtk.ListBox()
+        self._entries_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._entries_list.add_css_class("boxed-list")
+        self._body_box.append(self._entries_list)
 
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         controls.set_halign(Gtk.Align.CENTER)
-        content.append(controls)
+        controls.set_margin_top(10)
+        controls.set_margin_bottom(12)
+        controls.set_margin_start(24)
+        controls.set_margin_end(24)
+        toolbar.add_bottom_bar(controls)
 
-        previous = Gtk.Button(label="Previous")
-        previous.set_icon_name("go-previous-symbolic")
+        previous = Gtk.Button()
+        previous.set_child(
+            Adw.ButtonContent(icon_name="go-previous-symbolic", label="Previous")
+        )
         previous.connect("clicked", self._on_previous_clicked)
         controls.append(previous)
 
-        next_button = Gtk.Button(label="Next")
-        next_button.set_icon_name("go-next-symbolic")
+        next_button = Gtk.Button()
+        next_button.set_child(
+            Adw.ButtonContent(icon_name="go-next-symbolic", label="Next")
+        )
         next_button.add_css_class("suggested-action")
         next_button.connect("clicked", self._on_next_clicked)
         controls.append(next_button)
@@ -163,7 +201,40 @@ class YearlyReportDialog(Adw.Dialog):
     def _slide_count(self) -> int:
         return 13
 
+    def _clear_entries(self) -> None:
+        child = self._entries_list.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._entries_list.remove(child)
+            child = nxt
+
+    def _make_color_dot(self, color_str: str | None) -> Gtk.Widget:
+        rgba = Gdk.RGBA()
+        if color_str and rgba.parse(color_str):
+            dot = Gtk.DrawingArea()
+            dot.set_content_width(10)
+            dot.set_content_height(10)
+            dot.set_valign(Gtk.Align.CENTER)
+
+            def _draw(_area, cr: cairo.Context, width: int, height: int, c=rgba) -> None:
+                cr.set_source_rgba(c.red, c.green, c.blue, c.alpha)
+                cr.arc(width / 2, height / 2, min(width, height) / 2, 0, 2 * 3.14159)
+                cr.fill()
+
+            dot.set_draw_func(_draw)
+            return dot
+
+        icon = Gtk.Image.new_from_icon_name("emblem-ok-symbolic")
+        icon.add_css_class("success")
+        icon.set_valign(Gtk.Align.CENTER)
+        return icon
+
     def _render_slide(self) -> None:
+        self._clear_entries()
+        vadj = self._scrolled.get_vadjustment()
+        if vadj is not None:
+            vadj.set_value(0)
+
         year = self._report["year"]
         if self._slide_index == 0:
             goals = self._report["completed_goals"]
@@ -171,10 +242,28 @@ class YearlyReportDialog(Adw.Dialog):
             started = self._report["started_items"]
             self._accent.set_text(str(year))
             self._headline.set_text("Your year in progress")
-            self._details.set_text(
-                f"{goals} goals completed\n{tasks} tasks completed\n{started} goals started"
-            )
             self._slide_label.set_text("Overview")
+
+            self._details.set_visible(False)
+            self._entries_list.set_visible(True)
+            self._body_box.set_valign(Gtk.Align.CENTER)
+
+            stats = [
+                ("Goals completed", goals, "emblem-ok-symbolic"),
+                ("Tasks completed", tasks, "object-select-symbolic"),
+                ("Goals started", started, "document-new-symbolic"),
+            ]
+            for label, count, icon_name in stats:
+                row = Adw.ActionRow()
+                row.set_title(label)
+                icon = Gtk.Image.new_from_icon_name(icon_name)
+                icon.set_valign(Gtk.Align.CENTER)
+                row.add_prefix(icon)
+                val_lbl = Gtk.Label(label=str(count))
+                val_lbl.add_css_class("title-3")
+                val_lbl.set_valign(Gtk.Align.CENTER)
+                row.add_suffix(val_lbl)
+                self._entries_list.append(row)
         else:
             month = self._slide_index
             entries = self._report["months"].get(month, [])
@@ -182,11 +271,31 @@ class YearlyReportDialog(Adw.Dialog):
             self._slide_label.set_text(f"{month} / 12")
             if entries:
                 self._headline.set_text(f"{len(entries)} accomplishment" + ("s" if len(entries) != 1 else ""))
-                lines = [f"{item['date'].strftime('%b %d')}  ·  {item['title']}\n{item['kind']}" for item in entries]
-                self._details.set_text("\n\n".join(lines))
+                self._details.set_visible(False)
+                self._entries_list.set_visible(True)
+                self._body_box.set_valign(Gtk.Align.START)
+
+                for item in entries:
+                    row = Adw.ActionRow()
+                    row.set_title(GLib.markup_escape_text(item["title"]))
+                    row.set_title_lines(0)
+                    row.set_subtitle(GLib.markup_escape_text(item["kind"]))
+                    row.set_subtitle_lines(0)
+                    row.add_prefix(self._make_color_dot(item.get("color")))
+
+                    date_lbl = Gtk.Label(label=item["date"].strftime("%b %d"))
+                    date_lbl.add_css_class("caption")
+                    date_lbl.add_css_class("dim-label")
+                    date_lbl.set_valign(Gtk.Align.CENTER)
+                    row.add_suffix(date_lbl)
+
+                    self._entries_list.append(row)
             else:
                 self._headline.set_text("A quiet month")
+                self._entries_list.set_visible(False)
+                self._details.set_visible(True)
                 self._details.set_text("No dated accomplishments recorded.")
+                self._body_box.set_valign(Gtk.Align.CENTER)
 
     def _on_previous_clicked(self, button: Gtk.Button) -> None:
         self._slide_index = (self._slide_index - 1) % self._slide_count()
@@ -198,12 +307,12 @@ class YearlyReportDialog(Adw.Dialog):
 
     def _on_play_toggled(self, button: Gtk.ToggleButton) -> None:
         if button.get_active():
-            button.set_label("Pause")
-            button.set_icon_name("media-playback-pause-symbolic")
+            self._play_content.set_label("Pause")
+            self._play_content.set_icon_name("media-playback-pause-symbolic")
             self._play_source = GLib.timeout_add_seconds(4, self._advance_slide)
         else:
-            button.set_label("Play")
-            button.set_icon_name("media-playback-start-symbolic")
+            self._play_content.set_label("Play")
+            self._play_content.set_icon_name("media-playback-start-symbolic")
             if self._play_source is not None:
                 GLib.source_remove(self._play_source)
                 self._play_source = None
@@ -213,10 +322,16 @@ class YearlyReportDialog(Adw.Dialog):
         self._render_slide()
         return True
 
-    def close(self) -> None:
+    def _stop_autoplay(self) -> None:
         if self._play_source is not None:
             GLib.source_remove(self._play_source)
             self._play_source = None
+
+    def _on_closed(self, dialog: Adw.Dialog) -> None:
+        self._stop_autoplay()
+
+    def close(self) -> None:
+        self._stop_autoplay()
         super().close()
 
 

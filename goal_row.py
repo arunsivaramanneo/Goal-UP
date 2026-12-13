@@ -5,7 +5,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk, Gdk, GObject
+from gi.repository import Adw, Gtk, Gdk, GObject, GLib
 import cairo
 
 import uuid
@@ -307,13 +307,14 @@ class SubTaskRow(Adw.ActionRow):
 
     def _update_style(self) -> None:
         recur_sym = " 🔄" if self._recurrence != "none" else ""
+        escaped_text = GLib.markup_escape_text(self._text)
         if self._completed:
             self.add_css_class("dim-label")
-            self.set_title(f"<s>{self._text}{recur_sym}</s>")
+            self.set_title(f"<s>{escaped_text}{recur_sym}</s>")
             self.set_use_markup(True)
         else:
             self.remove_css_class("dim-label")
-            self.set_title(f"{self._text}{recur_sym}")
+            self.set_title(f"{escaped_text}{recur_sym}")
             self.set_use_markup(True)
 
     def _update_days_remaining(self) -> None:
@@ -908,7 +909,7 @@ class GoalRow(Adw.ExpanderRow):
     def _on_add_task(self, widget: Gtk.Widget) -> None:
         """Handle add task action."""
         text = self.task_entry.get_text().strip()
-        if not text:
+        if not text and not isinstance(widget, Gtk.Button):
             return
         possible_parents = [(row.id, row.task_text) for row in self._subtask_rows]
         dialog = EditTaskDialog(text, possible_parents=possible_parents)
@@ -919,11 +920,16 @@ class GoalRow(Adw.ExpanderRow):
 
     def _on_new_task_save(self, dialog: EditTaskDialog, text: str, end_date: str, parent_id: str, end_time: str, completion_date: str, recurrence: str, recurrence_days: str) -> None:
         """Add a task created through the quick-add field."""
-        self._add_subtask(text, False, end_date=end_date, parent_id=parent_id, end_time=end_time, recurrence=recurrence, recurrence_days=recurrence_days)
+        row = self._add_subtask(text, bool(completion_date), end_date=end_date, parent_id=parent_id, end_time=end_time, recurrence=recurrence, recurrence_days=recurrence_days)
+        if completion_date:
+            row._completion_date = completion_date
+            row._update_days_remaining()
+            row._update_style()
         self.task_entry.set_text("")
         self._extend_end_date_to_tasks()
         self.reorder_tasks()
         self._update_progress()
+        self._check_auto_complete()
         self._update_nudge_badge()
         self.emit("goal-changed")
 

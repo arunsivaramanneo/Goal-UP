@@ -47,7 +47,7 @@ class MainWindow(Adw.ApplicationWindow):
         Adw.StyleManager.get_default().connect("notify::dark", self._on_system_dark_changed)
         
         self.set_title("Goal UP")
-        self.set_default_size(1200, 850)
+        self.set_default_size(1440, 960)
         
         # Set icon
         icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
@@ -201,7 +201,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Clamp for responsive width
         clamp = Adw.Clamp()
-        clamp.set_maximum_size(600)
+        clamp.set_maximum_size(740)
         clamp.set_tightening_threshold(400)
         scrolled.set_child(clamp)
 
@@ -820,6 +820,7 @@ class MainWindow(Adw.ApplicationWindow):
                         to_check.append(g["id"])
         
         for g in all_goals:
+            if g["id"] != row.id and g["id"] not in descendants:
                 possible_parents.append((g["id"], g["title"]))
 
         dialog = EditGoalDialog(row.goal_title, row.description, row.end_date, row.parent_id, row.color, possible_parents, row.end_time, getattr(row, "_completion_date", ""), row.goal_type, row.current_value, row.target_value, row.unit, row.target_year)
