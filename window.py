@@ -6,11 +6,11 @@ import os
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk, Gdk, Gio, GLib
+from gi.repository import Adw, Gtk, Gdk, Gio, GLib, GObject
 
 from goal_row import GoalRow
 from edit_dialog import EditGoalDialog
-from storage import load_tasks, save_tasks, export_to_ics, export_backup, import_backup, load_settings, save_settings
+from storage import get_data_path, load_tasks, save_tasks, export_to_ics, export_backup, import_backup, load_settings, save_settings, rollover_incomplete_goals
 from summary_widget import GoalPieChartsWidget, GoalTrendWidget, NotificationWidget, TimerWidget, CalendarWidget
 from timeline_widget import TimelineWidget
 from report_dialog import YearlyReportDialog, WeeklyReviewDialog
@@ -71,12 +71,22 @@ class MainWindow(Adw.ApplicationWindow):
             self.set_icon_name("application-x-executable")
 
         # Main layout
+        self.toast_overlay = Adw.ToastOverlay()
+        self.set_content(self.toast_overlay)
+
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.set_content(main_box)
+        self.toast_overlay.set_child(main_box)
 
         # Header bar
         header = Adw.HeaderBar()
         main_box.append(header)
+
+        # Left sidebar toggle button
+        self.left_sidebar_btn = Gtk.ToggleButton()
+        self.left_sidebar_btn.set_icon_name("sidebar-show-symbolic")
+        self.left_sidebar_btn.set_tooltip_text("Toggle Timeline & Years Sidebar (F9)")
+        self.left_sidebar_btn.set_active(True)
+        header.pack_start(self.left_sidebar_btn)
 
         # Primary Menu
         menu_button = Gtk.MenuButton()
@@ -86,8 +96,18 @@ class MainWindow(Adw.ApplicationWindow):
         menu_model = Gio.Menu()
         menu_button.set_menu_model(menu_model)
 
-        # About
+        # Year rollover, Shortcuts & About
+        menu_model.append("Carry Over Incomplete Goals to Next Year", "win.rollover-next-year")
+        menu_model.append("Keyboard Shortcuts", "win.shortcuts")
         menu_model.append("About Goal UP", "win.about")
+
+        rollover_action = Gio.SimpleAction.new("rollover-next-year", None)
+        rollover_action.connect("activate", self._on_rollover_next_year_clicked)
+        self.add_action(rollover_action)
+
+        shortcuts_action = Gio.SimpleAction.new("shortcuts", None)
+        shortcuts_action.connect("activate", self._on_shortcuts_clicked)
+        self.add_action(shortcuts_action)
 
         # About Action
         about_action = Gio.SimpleAction.new("about", None)
@@ -133,6 +153,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.widget_toggle_button.connect("toggled", self._on_widget_toggled)
         header.pack_end(self.widget_toggle_button)
 
+        # Right sidebar toggle button
+        self.right_sidebar_btn = Gtk.ToggleButton()
+        self.right_sidebar_btn.set_icon_name("sidebar-show-right-symbolic")
+        self.right_sidebar_btn.set_tooltip_text("Toggle Calendar & Alerts Sidebar (Ctrl+B)")
+        self.right_sidebar_btn.set_active(True)
+        header.pack_end(self.right_sidebar_btn)
+
         # Actions for the menu
         export_ics_action = Gio.SimpleAction.new("export-ics", None)
         export_ics_action.connect("activate", self._on_export_ics_clicked)
@@ -146,13 +173,37 @@ class MainWindow(Adw.ApplicationWindow):
         import_json_action.connect("activate", self._on_import_json_clicked)
         self.add_action(import_json_action)
 
-        # Content area (Sidebar + Main + Sidebar)
-        content_horizontal_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        main_box.append(content_horizontal_box)
+        # Responsive split layout: Right OverlaySplitView -> Left OverlaySplitView -> Scrolled Center
+        self.right_split = Adw.OverlaySplitView()
+        self.right_split.set_sidebar_position(Gtk.PackType.END)
+        self.right_split.set_min_sidebar_width(300)
+        self.right_split.set_max_sidebar_width(370)
+        self.right_split.set_vexpand(True)
+        main_box.append(self.right_split)
+
+        self.left_split = Adw.OverlaySplitView()
+        self.left_split.set_sidebar_position(Gtk.PackType.START)
+        self.left_split.set_min_sidebar_width(240)
+        self.left_split.set_max_sidebar_width(310)
+        self.right_split.set_content(self.left_split)
+
+        self.left_sidebar_btn.bind_property(
+            "active", self.left_split, "show-sidebar",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE
+        )
+        self.right_sidebar_btn.bind_property(
+            "active", self.right_split, "show-sidebar",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE
+        )
+
+        collapse_bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 1100sp"))
+        collapse_bp.add_setter(self.left_split, "collapsed", True)
+        collapse_bp.add_setter(self.right_split, "collapsed", True)
+        self.add_breakpoint(collapse_bp)
 
         # Left Sidebar: Years + Timeline
         left_sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        content_horizontal_box.append(left_sidebar)
+        self.left_split.set_sidebar(left_sidebar)
 
         self._selected_year = date.today().year
         self._year_rows = {}
@@ -188,16 +239,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.timeline_widget.set_vexpand(True)
         left_sidebar.append(self.timeline_widget)
 
-        # Separator
-        separator = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-        content_horizontal_box.append(separator)
-
         # Scrolled window for main content
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_vexpand(True)
         scrolled.set_hexpand(True)
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        content_horizontal_box.append(scrolled)
+        self.left_split.set_content(scrolled)
 
         # Clamp for responsive width
         clamp = Adw.Clamp()
@@ -270,6 +317,39 @@ class MainWindow(Adw.ApplicationWindow):
             filter_pills.append(btn)
             self._filter_buttons[key] = btn
 
+        # Category & Priority filter bar
+        sub_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        content_box.append(sub_filter_bar)
+
+        cat_lbl = Gtk.Label(label="Category:")
+        cat_lbl.add_css_class("caption")
+        cat_lbl.add_css_class("dim-label")
+        sub_filter_bar.append(cat_lbl)
+
+        self._active_category = None
+        self._category_values = [None]
+        self._rebuilding_categories = False
+        self._category_model = Gtk.StringList()
+        self._category_model.append("All Categories")
+        self.category_dropdown = Gtk.DropDown(model=self._category_model)
+        self.category_dropdown.set_hexpand(True)
+        self.category_dropdown.connect("notify::selected", self._on_category_filter_changed)
+        sub_filter_bar.append(self.category_dropdown)
+
+        prio_lbl = Gtk.Label(label="Priority:")
+        prio_lbl.add_css_class("caption")
+        prio_lbl.add_css_class("dim-label")
+        sub_filter_bar.append(prio_lbl)
+
+        self._active_priority = None
+        self._priority_values = [None, "high", "medium", "low"]
+        prio_model = Gtk.StringList()
+        for label in ("All Priorities", "High", "Medium", "Low"):
+            prio_model.append(label)
+        self.priority_dropdown = Gtk.DropDown(model=prio_model)
+        self.priority_dropdown.connect("notify::selected", self._on_priority_filter_changed)
+        sub_filter_bar.append(self.priority_dropdown)
+
         # Goals list in a preferences group
         self.goals_group = Adw.PreferencesGroup()
         self.goals_group.set_title("Goals")
@@ -300,17 +380,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.summary_widget = GoalTrendWidget()
         content_box.append(self.summary_widget)
 
-        # Right sidebar separator
-        right_separator = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-        content_horizontal_box.append(right_separator)
-
         # Right sidebar as scrollable content
         right_scrolled = Gtk.ScrolledWindow()
         right_scrolled.set_vexpand(True)
         right_scrolled.set_hexpand(False)
-        right_scrolled.set_size_request(350, -1) # Increase width to 350
         right_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        content_horizontal_box.append(right_scrolled)
+        self.right_split.set_sidebar(right_scrolled)
 
         # Right sidebar box
         right_sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -331,10 +406,25 @@ class MainWindow(Adw.ApplicationWindow):
         # Trend widget no longer needed
         self.trend_widget = None
 
+        # Undo state & external file sync tracking
+        self._undo_stack = []
+        self._last_loaded_mtime = self._get_tasks_mtime()
+
         # Load existing goals
+        self._last_checked_year = date.today().year
         self._load_goals()
         self._update_empty_state()
         self._update_summary()
+
+        # Setup keyboard shortcuts
+        self._setup_shortcuts()
+
+        # Reload if tasks.json changed externally (e.g. from GNOME Shell extension)
+        self.connect("notify::is-active", self._on_window_active_changed)
+
+        # Periodically check if the calendar year turned while app stayed open
+        self._year_check_source = GLib.timeout_add_seconds(3600, self._check_year_rollover)
+        self.connect("destroy", self._on_window_destroy)
 
         # Initialize notifications
         self.notification_manager = NotificationManager(app)
@@ -424,6 +514,196 @@ class MainWindow(Adw.ApplicationWindow):
         """Check for events due today and notify."""
         goals = self._get_goals_data()
         self.notification_manager.check_upcoming_events(goals)
+
+    def _get_tasks_mtime(self) -> float:
+        try:
+            return get_data_path().stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _on_window_active_changed(self, _win, _pspec) -> None:
+        """Reload goals if tasks.json was updated externally (e.g. from GNOME Shell extension)."""
+        if not self.is_active():
+            return
+        mtime = self._get_tasks_mtime()
+        if mtime > getattr(self, "_last_loaded_mtime", 0.0):
+            self._load_goals()
+            self._update_empty_state()
+            self._update_summary()
+
+    def _setup_shortcuts(self) -> None:
+        """Register global keyboard shortcuts on the main window."""
+        controller = Gtk.ShortcutController()
+        controller.set_scope(Gtk.ShortcutScope.MANAGED)
+        self.add_controller(controller)
+
+        def add_shortcut(accel: str, callback) -> None:
+            trigger = Gtk.ShortcutTrigger.parse_string(accel)
+            action = Gtk.CallbackAction.new(lambda _w, _args, fn=callback: (fn(), True)[1])
+            controller.add_shortcut(Gtk.Shortcut.new(trigger, action))
+
+        add_shortcut("<Ctrl>n", lambda: self.goal_entry.grab_focus())
+        add_shortcut("<Ctrl><Shift>n", self._open_blank_goal_dialog)
+        add_shortcut("<Ctrl>f", lambda: self.search_entry.grab_focus())
+        add_shortcut("<Ctrl>r", lambda: self._on_weekly_review_clicked(None))
+        add_shortcut("<Ctrl>y", lambda: self._on_report_clicked(None))
+        add_shortcut("<Ctrl>z", self._undo_last_delete)
+        add_shortcut("F9", lambda: self.left_sidebar_btn.set_active(not self.left_sidebar_btn.get_active()))
+        add_shortcut("<Ctrl>b", lambda: self.right_sidebar_btn.set_active(not self.right_sidebar_btn.get_active()))
+        add_shortcut("<Ctrl>question", lambda: self._on_shortcuts_clicked(None, None))
+
+    def _open_blank_goal_dialog(self) -> None:
+        current_color = self.color_button.get_rgba().to_string()
+        default_year = getattr(self, "_selected_year", None) or date.today().year
+        dialog = EditGoalDialog("", color=current_color, target_year=default_year, is_new=True)
+        dialog.connect("save", self._on_new_goal_save)
+        dialog.present(self)
+
+    def _on_shortcuts_clicked(self, action, parameter) -> None:
+        """Show keyboard shortcuts reference dialog."""
+        shortcuts = [
+            ("Ctrl + N", "Focus Add Goal entry"),
+            ("Ctrl + Shift + N", "Open New Goal dialog (with templates)"),
+            ("Ctrl + F", "Focus Search box"),
+            ("Ctrl + R", "Open Weekly Review"),
+            ("Ctrl + Y", "Open Year in Review"),
+            ("Ctrl + Z", "Undo last deleted goal or task"),
+            ("F9", "Toggle Left Sidebar (Years &amp; Timeline)"),
+            ("Ctrl + B", "Toggle Right Sidebar (Calendar &amp; Alerts)"),
+        ]
+        dialog = Adw.Dialog()
+        dialog.set_title("Keyboard Shortcuts")
+        dialog.set_content_width(420)
+        dialog.set_content_height(420)
+
+        toolbar = Adw.ToolbarView()
+        dialog.set_child(toolbar)
+        toolbar.add_top_bar(Adw.HeaderBar())
+
+        group = Adw.PreferencesGroup()
+        group.set_margin_top(16)
+        group.set_margin_bottom(16)
+        group.set_margin_start(16)
+        group.set_margin_end(16)
+        for keys, desc in shortcuts:
+            row = Adw.ActionRow()
+            row.set_title(desc)
+            lbl = Gtk.Label(label=keys)
+            lbl.add_css_class("dim-label")
+            lbl.add_css_class("caption")
+            lbl.set_valign(Gtk.Align.CENTER)
+            row.add_suffix(lbl)
+            group.add(row)
+        toolbar.set_content(group)
+        dialog.present(self)
+
+    def _on_category_filter_changed(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if getattr(self, "_rebuilding_categories", False):
+            return
+        idx = dropdown.get_selected()
+        if 0 <= idx < len(self._category_values):
+            self._active_category = self._category_values[idx]
+        else:
+            self._active_category = None
+        self._apply_filters()
+
+    def _on_priority_filter_changed(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        idx = dropdown.get_selected()
+        if 0 <= idx < len(self._priority_values):
+            self._active_priority = self._priority_values[idx]
+        else:
+            self._active_priority = None
+        self._apply_filters()
+
+    def _rebuild_category_filter(self, goals: list) -> None:
+        if not hasattr(self, "category_dropdown"):
+            return
+        self._rebuilding_categories = True
+        try:
+            cats = sorted({(g.get("category") or "").strip() for g in goals if (g.get("category") or "").strip()})
+            model = Gtk.StringList()
+            model.append("All Categories")
+            values = [None]
+            selected_idx = 0
+            for cat in cats:
+                model.append(cat)
+                values.append(cat)
+                if self._active_category == cat:
+                    selected_idx = len(values) - 1
+            if self._active_category and selected_idx == 0:
+                self._active_category = None
+            self._category_values = values
+            self.category_dropdown.set_model(model)
+            self.category_dropdown.set_selected(selected_idx)
+        finally:
+            self._rebuilding_categories = False
+
+    def _on_window_destroy(self, *_args) -> None:
+        """Clean up periodic timers on window close."""
+        if getattr(self, "_year_check_source", None) is not None:
+            GLib.source_remove(self._year_check_source)
+            self._year_check_source = None
+
+    def _check_year_rollover(self) -> bool:
+        """Automatically roll over incomplete goals if the calendar year changed."""
+        today_year = date.today().year
+        if today_year > self._last_checked_year:
+            self._last_checked_year = today_year
+            self._selected_year = today_year
+            self._load_goals()
+            self._update_empty_state()
+            self._update_summary()
+        return True
+
+    def _on_rollover_next_year_clicked(self, action: Gio.SimpleAction, parameter: GLib.Variant = None) -> None:
+        """Prompt to carry over incomplete goals from the current year to next year."""
+        curr_year = date.today().year
+        next_year = curr_year + 1
+        goals = self._get_goals_data()
+        eligible = [
+            g for g in goals
+            if not g.get("completed", False) and (g.get("target_year") or curr_year) <= curr_year
+        ]
+
+        if not eligible:
+            dialog = Adw.AlertDialog(
+                heading="Nothing to Carry Over",
+                body=f"All goals for {curr_year} are already completed or scheduled in a future year."
+            )
+            dialog.add_response("ok", "OK")
+            dialog.set_default_response("ok")
+            dialog.present(self)
+            return
+
+        count = len(eligible)
+        noun = "goal" if count == 1 else "goals"
+        dialog = Adw.AlertDialog(
+            heading=f"Carry Over to {next_year}?",
+            body=f"Move {count} incomplete {noun} (and all tasks under them) into {next_year}?"
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("carry", f"Move to {next_year}")
+        dialog.set_response_appearance("carry", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("carry")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_rollover_confirmed, next_year)
+        dialog.present(self)
+
+    def _on_rollover_confirmed(self, dialog: Adw.AlertDialog, response: str, next_year: int) -> None:
+        if response != "carry":
+            return
+        goals = self._get_goals_data()
+        goals, rolled_count = rollover_incomplete_goals(goals, target_year=next_year)
+        if rolled_count > 0:
+            save_tasks(goals)
+            self._selected_year = next_year
+            self._load_goals()
+            self._update_empty_state()
+            self._update_summary()
+            noun = "goal" if rolled_count == 1 else "goals"
+            self.toast_overlay.add_toast(
+                Adw.Toast.new(f"Carried over {rolled_count} incomplete {noun} to {next_year}")
+            )
 
     def _on_about_clicked(self, action: Gio.SimpleAction, parameter: GLib.Variant = None) -> None:
         """Show the About dialog."""
@@ -571,10 +851,12 @@ class MainWindow(Adw.ApplicationWindow):
             self._rebuilding_years = False
 
     def _apply_filters(self) -> None:
-        """Filter visible GoalRows by selected year, search query, and active status pill."""
+        """Filter visible GoalRows by selected year, search query, category, priority, and status pill."""
         query = self.search_entry.get_text().strip().lower() if hasattr(self, "search_entry") else ""
         mode = getattr(self, "_active_filter", "all")
         sel_year = getattr(self, "_selected_year", None)
+        sel_cat = getattr(self, "_active_category", None)
+        sel_prio = getattr(self, "_active_priority", None)
         today_str = date.today().isoformat()
 
         total_rows = 0
@@ -584,6 +866,8 @@ class MainWindow(Adw.ApplicationWindow):
             if isinstance(row, GoalRow):
                 total_rows += 1
                 matches_year = (sel_year is None) or (row.target_year == sel_year)
+                matches_cat = (sel_cat is None) or (row.category == sel_cat)
+                matches_prio = (sel_prio is None) or (row.priority == sel_prio)
                 matches_mode = True
                 if mode == "active":
                     matches_mode = not row.completed
@@ -599,11 +883,15 @@ class MainWindow(Adw.ApplicationWindow):
 
                 matches_query = True
                 if query:
-                    in_goal = query in row.goal_title.lower() or query in row.description.lower()
+                    in_goal = (
+                        query in row.goal_title.lower()
+                        or query in row.description.lower()
+                        or query in row.category.lower()
+                    )
                     in_tasks = any(query in t.get("text", "").lower() for t in row.get_tasks())
                     matches_query = in_goal or in_tasks
 
-                show = matches_year and matches_mode and matches_query
+                show = matches_year and matches_cat and matches_prio and matches_mode and matches_query
                 row.set_visible(show)
                 if show:
                     visible_rows += 1
@@ -739,7 +1027,11 @@ class MainWindow(Adw.ApplicationWindow):
                     "current_value": row.current_value,
                     "target_value": row.target_value,
                     "unit": row.unit,
-                    "target_year": row.target_year
+                    "target_year": row.target_year,
+                    "rolled_over_from": row.rolled_over_from,
+                    "priority": row.priority,
+                    "category": row.category,
+                    "notes": row.notes
                 })
             row = row.get_next_sibling()
         return goals
@@ -747,18 +1039,34 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_add_clicked(self, widget: Gtk.Widget) -> None:
         """Handle add button click or entry activation."""
         text = self.goal_entry.get_text().strip()
-        if not text:
+        if not text and not isinstance(widget, Gtk.Button):
             return
 
         current_color = self.color_button.get_rgba().to_string()
         default_year = getattr(self, "_selected_year", None) or date.today().year
-        dialog = EditGoalDialog(text, color=current_color, target_year=default_year)
+        dialog = EditGoalDialog(text, color=current_color, target_year=default_year, is_new=True)
         dialog.connect("save", self._on_new_goal_save)
         dialog.present(self)
 
     def _on_new_goal_save(self, dialog: EditGoalDialog, title: str, description: str, end_date: str, parent_id: str, color: str, end_time: str, completion_date: str, goal_type: str, current_value: float, target_value: float, unit: str, target_year: int) -> None:
         """Add a goal created through the quick-add field."""
-        self._add_goal(title, description, False, [], None, end_date=end_date, parent_id=parent_id, color=color, end_time=end_time, recurrence="none", recurrence_days="", goal_type=goal_type, current_value=current_value, target_value=target_value, unit=unit, target_year=target_year)
+        starter_tasks = [
+            {"text": t_text, "completed": False, "end_date": end_date}
+            for t_text in getattr(dialog, "template_tasks", [])
+        ]
+        self._add_goal(
+            title, description, bool(completion_date), starter_tasks, None,
+            end_date=end_date, parent_id=parent_id, color=color, end_time=end_time,
+            recurrence="none", recurrence_days="", goal_type=goal_type,
+            current_value=current_value, target_value=target_value, unit=unit,
+            target_year=target_year, priority=dialog.priority, category=dialog.category,
+            notes=dialog.notes
+        )
+        if completion_date:
+            last = self.goal_list.get_last_child()
+            if isinstance(last, GoalRow):
+                last._completion_date = completion_date
+                last._update_days_remaining()
         self.goal_entry.set_text("")
         self._set_random_color()
         self._reorder_goals()
@@ -775,11 +1083,12 @@ class MainWindow(Adw.ApplicationWindow):
         rgba.alpha = 1.0
         self.color_button.set_rgba(rgba)
 
-    def _add_goal(self, title: str, description: str, completed: bool, tasks: list, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None) -> None:
+    def _add_goal(self, title: str, description: str, completed: bool, tasks: list, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None, rolled_over_from: int = None, priority: str = "medium", category: str = "", notes: list = None) -> None:
         """Add a new goal to the list."""
-        row = GoalRow(title, description, completed, tasks, created_at, end_date, id, parent_id, depth, color=color, end_time=end_time, recurrence=recurrence, recurrence_days=recurrence_days, goal_type=goal_type, current_value=current_value, target_value=target_value, unit=unit, target_year=target_year)
+        row = GoalRow(title, description, completed, tasks, created_at, end_date, id, parent_id, depth, color=color, end_time=end_time, recurrence=recurrence, recurrence_days=recurrence_days, goal_type=goal_type, current_value=current_value, target_value=target_value, unit=unit, target_year=target_year, rolled_over_from=rolled_over_from, priority=priority, category=category, notes=notes)
         row.connect("goal-changed", self._on_goal_changed)
         row.connect("goal-deleted", self._on_goal_deleted)
+        row.connect("subtask-deleted", self._on_subtask_deleted)
         row.connect("edit-requested", self._on_edit_requested)
         row.connect("reminder-set", self._on_reminder_set)
         self.goal_list.append(row)
@@ -789,12 +1098,104 @@ class MainWindow(Adw.ApplicationWindow):
         self._save_goals()
         self._apply_filters()
 
+    def _snapshot_goal_row(self, row: GoalRow) -> dict:
+        return {
+            "id": row.id,
+            "parent_id": row.parent_id,
+            "title": row.goal_title,
+            "description": row.description,
+            "completed": row.completed,
+            "tasks": row.get_tasks(),
+            "created_at": row.created_at,
+            "end_date": row.end_date,
+            "end_time": row.end_time,
+            "completion_date": getattr(row, "_completion_date", ""),
+            "color": row.color,
+            "recurrence": row.recurrence,
+            "recurrence_days": row.recurrence_days,
+            "goal_type": row.goal_type,
+            "current_value": row.current_value,
+            "target_value": row.target_value,
+            "unit": row.unit,
+            "target_year": row.target_year,
+            "rolled_over_from": row.rolled_over_from,
+            "priority": row.priority,
+            "category": row.category,
+            "notes": row.notes,
+        }
+
     def _on_goal_deleted(self, row: GoalRow) -> None:
-        """Handle goal deletion."""
+        """Handle goal deletion with Undo toast."""
+        snapshot = self._snapshot_goal_row(row)
+        self._undo_stack.append(("goal", snapshot))
         self.goal_list.remove(row)
         self._save_goals()
         self._update_empty_state()
         self._apply_filters()
+        self._show_undo_toast(f"Deleted goal '{snapshot['title']}'")
+
+    def _on_subtask_deleted(self, row: GoalRow, task_snapshot: dict) -> None:
+        """Record deleted subtask for Undo toast."""
+        self._undo_stack.append(("task", (row.id, task_snapshot)))
+        self._show_undo_toast(f"Deleted task '{task_snapshot.get('text', '')}'")
+
+    def _show_undo_toast(self, title: str) -> None:
+        if not hasattr(self, "toast_overlay"):
+            return
+        toast = Adw.Toast.new(title)
+        toast.set_timeout(5)
+        toast.set_button_label("Undo")
+        toast.connect("button-clicked", lambda _t: self._undo_last_delete())
+        self.toast_overlay.add_toast(toast)
+
+    def _undo_last_delete(self) -> None:
+        """Restore the most recently deleted goal or subtask."""
+        if not self._undo_stack:
+            return
+        kind, payload = self._undo_stack.pop()
+        if kind == "goal":
+            self._add_goal(
+                payload["title"],
+                payload["description"],
+                payload["completed"],
+                payload["tasks"],
+                payload["created_at"],
+                payload["end_date"],
+                payload["id"],
+                payload["parent_id"],
+                0,
+                payload["color"],
+                payload["end_time"],
+                payload["recurrence"],
+                payload["recurrence_days"],
+                payload["goal_type"],
+                payload["current_value"],
+                payload["target_value"],
+                payload["unit"],
+                payload["target_year"],
+                payload["rolled_over_from"],
+                payload["priority"],
+                payload["category"],
+                payload["notes"],
+            )
+            if payload.get("completion_date"):
+                last = self.goal_list.get_last_child()
+                if isinstance(last, GoalRow):
+                    last._completion_date = payload["completion_date"]
+                    last._update_days_remaining()
+            self._reorder_goals()
+            self._save_goals()
+            self._update_empty_state()
+            self._apply_filters()
+        elif kind == "task":
+            goal_id, task_dict = payload
+            row = self.goal_list.get_first_child()
+            while row is not None:
+                if isinstance(row, GoalRow) and row.id == goal_id:
+                    row.restore_subtask(task_dict)
+                    break
+                row = row.get_next_sibling()
+            self._apply_filters()
 
     def _on_reminder_set(self, row: GoalRow, task_text: str, date_str: str) -> None:
         """Handle reminder-set signal from a goal row."""
@@ -823,13 +1224,13 @@ class MainWindow(Adw.ApplicationWindow):
             if g["id"] != row.id and g["id"] not in descendants:
                 possible_parents.append((g["id"], g["title"]))
 
-        dialog = EditGoalDialog(row.goal_title, row.description, row.end_date, row.parent_id, row.color, possible_parents, row.end_time, getattr(row, "_completion_date", ""), row.goal_type, row.current_value, row.target_value, row.unit, row.target_year)
+        dialog = EditGoalDialog(row.goal_title, row.description, row.end_date, row.parent_id, row.color, possible_parents, row.end_time, getattr(row, "_completion_date", ""), row.goal_type, row.current_value, row.target_value, row.unit, row.target_year, row.priority, row.category, row.notes)
         dialog.connect("save", self._on_edit_save, row)
         dialog.present(self)
 
     def _on_edit_save(self, dialog: EditGoalDialog, title: str, description: str, end_date: str, parent_id: str, color: str, end_time: str, completion_date: str, goal_type: str, current_value: float, target_value: float, unit: str, target_year: int, row: GoalRow) -> None:
         """Handle save from edit dialog."""
-        row.update_details(title, description, end_date, parent_id, color, end_time, completion_date, goal_type, current_value, target_value, unit, target_year)
+        row.update_details(title, description, end_date, parent_id, color, end_time, completion_date, goal_type, current_value, target_value, unit, target_year, dialog.priority, dialog.category, dialog.notes)
         self._reorder_goals()
         self._apply_filters()
         self._save_goals()
@@ -845,6 +1246,10 @@ class MainWindow(Adw.ApplicationWindow):
             
         goals = load_tasks()
         curr_year = date.today().year
+        goals, rolled_count = rollover_incomplete_goals(goals, target_year=curr_year)
+        if rolled_count > 0:
+            save_tasks(goals)
+
         for goal in goals:
             g_end_date = goal.get("end_date", "")
             g_tasks = goal.get("tasks", [])
@@ -867,7 +1272,11 @@ class MainWindow(Adw.ApplicationWindow):
                 goal.get("current_value", 0.0),
                 goal.get("target_value", 10.0),
                 goal.get("unit", ""),
-                g_year
+                g_year,
+                goal.get("rolled_over_from"),
+                goal.get("priority", "medium"),
+                goal.get("category", ""),
+                goal.get("notes", [])
             )
             if goal.get("completion_date"):
                 row = self.goal_list.get_last_child()
@@ -875,9 +1284,19 @@ class MainWindow(Adw.ApplicationWindow):
                     row._completion_date = goal["completion_date"]
                     row._update_days_remaining()
         
+        self._last_loaded_mtime = self._get_tasks_mtime()
         self._reorder_goals()
-        self.goals_group.set_title(f"Goals · {self._selected_year}")
+        if self._selected_year is None:
+            self.goals_group.set_title("Goals · All Years")
+        else:
+            self.goals_group.set_title(f"Goals · {self._selected_year}")
         self._apply_filters()
+
+        if rolled_count > 0 and hasattr(self, "toast_overlay"):
+            noun = "goal" if rolled_count == 1 else "goals"
+            self.toast_overlay.add_toast(
+                Adw.Toast.new(f"Automatically carried over {rolled_count} incomplete {noun} to {curr_year}")
+            )
 
     def _save_goals(self) -> None:
         """Save all goals to storage."""
@@ -903,10 +1322,15 @@ class MainWindow(Adw.ApplicationWindow):
                     "current_value": row.current_value,
                     "target_value": row.target_value,
                     "unit": row.unit,
-                    "target_year": row.target_year
+                    "target_year": row.target_year,
+                    "rolled_over_from": row.rolled_over_from,
+                    "priority": row.priority,
+                    "category": row.category,
+                    "notes": row.notes
                 })
             row = row.get_next_sibling()
         save_tasks(goals)
+        self._last_loaded_mtime = self._get_tasks_mtime()
         self._update_summary_from_list(goals)
     
     def _reorder_goals(self) -> None:
@@ -924,10 +1348,12 @@ class MainWindow(Adw.ApplicationWindow):
 
         # 2. Identify hierarchy
         # Sort all_rows before building hierarchy to ensure consistent ordering within groups
+        prio_rank = {"high": 0, "medium": 1, "low": 2}
         all_rows.sort(key=lambda r: (
             r.completed,
             r.end_date == "",
             r.end_date,
+            prio_rank.get(r.priority, 1),
             r.end_time
         ))
 
@@ -974,13 +1400,17 @@ class MainWindow(Adw.ApplicationWindow):
         while row is not None:
             if isinstance(row, GoalRow):
                 goals.append({
+                    "id": row.id,
                     "title": row.goal_title,
                     "completed": row.completed,
                     "end_date": row.end_date,
                     "completion_date": getattr(row, "_completion_date", ""),
                     "tasks": row.get_tasks(),
                     "color": row.color,
-                    "target_year": row.target_year
+                    "target_year": row.target_year,
+                    "priority": row.priority,
+                    "category": row.category,
+                    "notes": row.notes
                 })
             row = row.get_next_sibling()
         self._update_summary_from_list(goals)
@@ -988,6 +1418,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _update_summary_from_list(self, goals: list) -> None:
         """Update the summary widget with the given list of goals."""
         self._rebuild_year_sidebar(goals)
+        self._rebuild_category_filter(goals)
         sel_year = getattr(self, "_selected_year", None)
         view_goals = [g for g in goals if sel_year is None or (g.get("target_year") or date.today().year) == sel_year]
 

@@ -52,6 +52,17 @@ def build_yearly_report(goals: list[dict], year: int | None = None) -> dict:
                 "color": goal.get("color"),
             })
 
+        for note in goal.get("notes", []):
+            nd = _parse_date(note.get("date", ""))
+            ntext = (note.get("text") or "").strip()
+            if nd and nd.year == year and ntext:
+                months[nd.month].append({
+                    "title": ntext,
+                    "kind": f"Check-in note · {goal_title}",
+                    "date": nd,
+                    "color": goal.get("color"),
+                })
+
         for task in goal.get("tasks", []):
             if task.get("completed"):
                 completed_tasks += 1
@@ -249,17 +260,17 @@ class YearlyReportDialog(Adw.Dialog):
             self._body_box.set_valign(Gtk.Align.CENTER)
 
             stats = [
-                ("Goals completed", goals, "emblem-ok-symbolic"),
-                ("Tasks completed", tasks, "object-select-symbolic"),
-                ("Goals started", started, "document-new-symbolic"),
+                ("Goals completed", str(goals), "emblem-ok-symbolic"),
+                ("Tasks completed", str(tasks), "object-select-symbolic"),
+                ("Goals started", str(started), "document-new-symbolic"),
             ]
-            for label, count, icon_name in stats:
+            for label, count_str, icon_name in stats:
                 row = Adw.ActionRow()
                 row.set_title(label)
                 icon = Gtk.Image.new_from_icon_name(icon_name)
                 icon.set_valign(Gtk.Align.CENTER)
                 row.add_prefix(icon)
-                val_lbl = Gtk.Label(label=str(count))
+                val_lbl = Gtk.Label(label=count_str)
                 val_lbl.add_css_class("title-3")
                 val_lbl.set_valign(Gtk.Align.CENTER)
                 row.add_suffix(val_lbl)

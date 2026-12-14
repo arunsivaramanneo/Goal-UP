@@ -12,6 +12,12 @@
     font-size: 11pt;
 }
 
+.goal-up-menu-section {
+    font-weight: bold;
+    font-size: 9pt;
+    color: rgba(255, 255, 255, 0.58);
+}
+
 .goal-up-menu-stat {
     font-size: 9.5pt;
     color: rgba(255, 255, 255, 0.78);

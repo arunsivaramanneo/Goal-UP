@@ -9,6 +9,69 @@ from gi.repository import Adw, Gtk, Gdk, GObject, GLib
 from datetime import datetime, date
 
 
+GOAL_TEMPLATES = [
+    {
+        "label": "Custom (Blank)",
+        "goal_type": "checklist",
+        "target_value": 10.0,
+        "unit": "",
+        "category": "",
+        "priority": "medium",
+        "tasks": [],
+    },
+    {
+        "label": "Read a Book (Numeric · pages)",
+        "goal_type": "numeric",
+        "target_value": 300.0,
+        "unit": "pages",
+        "category": "Learning",
+        "priority": "medium",
+        "tasks": [],
+    },
+    {
+        "label": "Fitness Habit (Numeric · workouts)",
+        "goal_type": "numeric",
+        "target_value": 50.0,
+        "unit": "workouts",
+        "category": "Health",
+        "priority": "high",
+        "tasks": [],
+    },
+    {
+        "label": "Learn a Skill (4 Milestones)",
+        "goal_type": "checklist",
+        "target_value": 10.0,
+        "unit": "",
+        "category": "Learning",
+        "priority": "medium",
+        "tasks": [
+            "Gather core resources & plan",
+            "Complete fundamentals",
+            "Build a hands-on practice project",
+            "Review, refine & document takeaways",
+        ],
+    },
+    {
+        "label": "Project Launch (Checklist)",
+        "goal_type": "checklist",
+        "target_value": 10.0,
+        "unit": "",
+        "category": "Work",
+        "priority": "high",
+        "tasks": [
+            "Define scope & success criteria",
+            "Build MVP / first draft",
+            "Test & gather feedback",
+            "Ship & announce",
+        ],
+    },
+]
+
+CATEGORY_PRESETS = ("Work", "Health", "Learning", "Finance", "Personal")
+PRIORITY_OPTIONS = ("high", "medium", "low")
+PRIORITY_LABELS = ("High", "Medium", "Low")
+
+
 class EditGoalDialog(Adw.Dialog):
     """Dialog for editing goal title, description, and end date."""
 
@@ -18,7 +81,7 @@ class EditGoalDialog(Adw.Dialog):
         "save": (GObject.SignalFlags.RUN_FIRST, None, (str, str, str, str, str, str, str, str, float, float, str, int)),  # title, description, end_date, parent_id, color, end_time, completion_date, goal_type, current_value, target_value, unit, target_year
     }
 
-    def __init__(self, title: str = "", description: str = "", end_date: str = "", parent_id: str = "", color: str = "", possible_parents: list[tuple[str, str]] = None, end_time: str = "", completion_date: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None):
+    def __init__(self, title: str = "", description: str = "", end_date: str = "", parent_id: str = "", color: str = "", possible_parents: list[tuple[str, str]] = None, end_time: str = "", completion_date: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None, priority: str = "medium", category: str = "", notes: list[dict] = None, is_new: bool = False):
         super().__init__()
 
         self._parent_id = parent_id
@@ -31,10 +94,15 @@ class EditGoalDialog(Adw.Dialog):
         self._target_value = float(target_value or 10.0)
         self._unit = unit or ""
         self._target_year = int(target_year) if target_year else date.today().year
+        self._priority = priority if priority in PRIORITY_OPTIONS else "medium"
+        self._category = category or ""
+        self._notes = [dict(n) for n in (notes or [])]
+        self._template_tasks = []
+        self._is_new = is_new
 
-        self.set_title("Edit Goal")
-        self.set_content_width(420)
-        self.set_content_height(620)
+        self.set_title("New Goal" if is_new else "Edit Goal")
+        self.set_content_width(460)
+        self.set_content_height(680)
 
         # Main layout
         toolbar_view = Adw.ToolbarView()
@@ -72,6 +140,22 @@ class EditGoalDialog(Adw.Dialog):
         content_box.set_margin_start(12)
         content_box.set_margin_end(12)
         clamp.set_child(content_box)
+
+        # Template selector (shown when creating a new goal)
+        if self._is_new:
+            tpl_group = Adw.PreferencesGroup()
+            tpl_group.set_title("Template (Optional)")
+            content_box.append(tpl_group)
+
+            self.template_row = Adw.ComboRow()
+            self.template_row.set_title("Goal Template")
+            tpl_model = Gtk.StringList()
+            for tpl in GOAL_TEMPLATES:
+                tpl_model.append(tpl["label"])
+            self.template_row.set_model(tpl_model)
+            self.template_row.set_selected(0)
+            self.template_row.connect("notify::selected", self._on_template_changed)
+            tpl_group.add(self.template_row)
 
         # Title group
         title_group = Adw.PreferencesGroup()
@@ -268,6 +352,59 @@ class EditGoalDialog(Adw.Dialog):
 
         self._sync_tracking_visibility()
 
+        # Priority & Category group
+        org_group = Adw.PreferencesGroup()
+        org_group.set_title("Priority &amp; Category")
+        content_box.append(org_group)
+
+        self.priority_row = Adw.ComboRow()
+        self.priority_row.set_title("Priority")
+        prio_model = Gtk.StringList()
+        for label in PRIORITY_LABELS:
+            prio_model.append(label)
+        self.priority_row.set_model(prio_model)
+        self.priority_row.set_selected(PRIORITY_OPTIONS.index(self._priority))
+        org_group.add(self.priority_row)
+
+        self.category_row = Adw.EntryRow()
+        self.category_row.set_title("Category / Tag")
+        self.category_row.set_text(self._category)
+        org_group.add(self.category_row)
+
+        presets_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        presets_box.set_margin_top(6)
+        for preset in CATEGORY_PRESETS:
+            chip = Gtk.Button(label=preset)
+            chip.add_css_class("pill")
+            chip.add_css_class("flat")
+            chip.connect("clicked", lambda _b, name=preset: self.category_row.set_text(name))
+            presets_box.append(chip)
+        org_group.add(presets_box)
+
+        # Check-in Notes & Reflections group
+        notes_group = Adw.PreferencesGroup()
+        notes_group.set_title("Check-in Notes")
+        notes_group.set_description("Log dated progress notes shown in Year in Review")
+        content_box.append(notes_group)
+
+        note_add_row = Adw.EntryRow()
+        note_add_row.set_title("Add a check-in note...")
+        add_note_btn = Gtk.Button()
+        add_note_btn.set_icon_name("list-add-symbolic")
+        add_note_btn.set_valign(Gtk.Align.CENTER)
+        add_note_btn.add_css_class("flat")
+        add_note_btn.connect("clicked", lambda _b: self._on_add_note(note_add_row))
+        note_add_row.connect("entry-activated", lambda r: self._on_add_note(r))
+        note_add_row.add_suffix(add_note_btn)
+        notes_group.add(note_add_row)
+
+        self._notes_list = Gtk.ListBox()
+        self._notes_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._notes_list.add_css_class("boxed-list")
+        self._notes_list.set_margin_top(6)
+        notes_group.add(self._notes_list)
+        self._rebuild_notes_list()
+
     def _on_pick_date_clicked(self, button: Gtk.Button) -> None:
         """Open a calendar popover."""
         print("Pick Date clicked")
@@ -406,6 +543,73 @@ class EditGoalDialog(Adw.Dialog):
         self.time_row.set_subtitle(self._chosen_time)
         popover.popdown()
 
+    @property
+    def priority(self) -> str:
+        return self._priority
+
+    @property
+    def category(self) -> str:
+        return self._category
+
+    @property
+    def notes(self) -> list[dict]:
+        return list(self._notes)
+
+    @property
+    def template_tasks(self) -> list[str]:
+        return list(self._template_tasks)
+
+    def _on_template_changed(self, row: Adw.ComboRow, _pspec) -> None:
+        idx = row.get_selected()
+        if idx < 0 or idx >= len(GOAL_TEMPLATES):
+            return
+        tpl = GOAL_TEMPLATES[idx]
+        self.goal_type_row.set_selected(1 if tpl["goal_type"] == "numeric" else 0)
+        self.target_spin.set_value(tpl["target_value"])
+        self.unit_row.set_text(tpl["unit"])
+        self.category_row.set_text(tpl["category"])
+        self.priority_row.set_selected(PRIORITY_OPTIONS.index(tpl["priority"]))
+        self._template_tasks = list(tpl["tasks"])
+
+    def _on_add_note(self, entry_row: Adw.EntryRow) -> None:
+        text = entry_row.get_text().strip()
+        if not text:
+            return
+        self._notes.append({"date": date.today().isoformat(), "text": text})
+        entry_row.set_text("")
+        self._rebuild_notes_list()
+
+    def _rebuild_notes_list(self) -> None:
+        child = self._notes_list.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._notes_list.remove(child)
+            child = nxt
+
+        if not self._notes:
+            self._notes_list.set_visible(False)
+            return
+
+        self._notes_list.set_visible(True)
+        for idx, note in enumerate(self._notes):
+            row = Adw.ActionRow()
+            row.set_title(GLib.markup_escape_text(note.get("text", "")))
+            row.set_title_lines(0)
+            row.set_subtitle(note.get("date", ""))
+            del_btn = Gtk.Button()
+            del_btn.set_icon_name("user-trash-symbolic")
+            del_btn.set_valign(Gtk.Align.CENTER)
+            del_btn.add_css_class("flat")
+            del_btn.add_css_class("circular")
+            del_btn.connect("clicked", lambda _b, i=idx: self._remove_note(i))
+            row.add_suffix(del_btn)
+            self._notes_list.append(row)
+
+    def _remove_note(self, index: int) -> None:
+        if 0 <= index < len(self._notes):
+            self._notes.pop(index)
+            self._rebuild_notes_list()
+
     def _on_goal_type_changed(self, row: Adw.ComboRow, pspec) -> None:
         self._sync_tracking_visibility()
 
@@ -458,6 +662,9 @@ class EditGoalDialog(Adw.Dialog):
         target_val = float(self.target_spin.get_value())
         unit = self.unit_row.get_text().strip()
         target_year = int(self.year_spin.get_value())
+        prio_idx = self.priority_row.get_selected()
+        self._priority = PRIORITY_OPTIONS[prio_idx] if 0 <= prio_idx < len(PRIORITY_OPTIONS) else "medium"
+        self._category = self.category_row.get_text().strip()
         self.emit("save", title, description, end_date, parent_id, color, self._chosen_time, self._chosen_completion_date, goal_type, current_val, target_val, unit, target_year)
         self.close()
 

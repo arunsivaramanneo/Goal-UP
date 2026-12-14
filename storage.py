@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import date, datetime
 from pathlib import Path
 
 
@@ -48,6 +49,47 @@ def save_settings(settings: dict) -> None:
             json.dump(settings, f, indent=2, ensure_ascii=False)
     except IOError:
         pass
+
+
+def _infer_goal_year(goal: dict, fallback_year: int) -> int:
+    """Determine a goal's target year, falling back to created_at or fallback_year."""
+    raw_year = goal.get("target_year")
+    if raw_year is not None:
+        try:
+            return int(raw_year)
+        except (TypeError, ValueError):
+            pass
+
+    created_at = goal.get("created_at", "")
+    if created_at:
+        try:
+            return datetime.fromisoformat(str(created_at).replace("Z", "+00:00")).year
+        except (TypeError, ValueError):
+            pass
+
+    return fallback_year
+
+
+def rollover_incomplete_goals(goals: list[dict], target_year: int | None = None) -> tuple[list[dict], int]:
+    """Carry over incomplete goals (and all tasks under them) from earlier years to target_year.
+
+    Returns (updated_goals, rolled_over_count).
+    """
+    target_year = target_year or date.today().year
+    rolled_count = 0
+
+    for goal in goals:
+        if goal.get("completed", False):
+            continue
+
+        goal_year = _infer_goal_year(goal, target_year)
+        if goal_year < target_year:
+            if not goal.get("rolled_over_from"):
+                goal["rolled_over_from"] = goal_year
+            goal["target_year"] = target_year
+            rolled_count += 1
+
+    return goals, rolled_count
 
 
 def load_tasks() -> list[dict]:

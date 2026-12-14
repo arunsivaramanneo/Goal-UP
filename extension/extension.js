@@ -19,7 +19,6 @@ export default class GoalUPExtension extends Extension {
         this._indicator = new PanelMenu.Button(0.0, 'Goal-UP Indicator', false);
 
         const box = new St.BoxLayout({
-            vertical: false,
             style_class: 'panel-status-menu-box',
         });
 
@@ -167,6 +166,72 @@ export default class GoalUPExtension extends Extension {
         }
     }
 
+    _saveTasks() {
+        try {
+            const dir = Gio.File.new_for_path(DATA_DIR);
+            if (!dir.query_exists(null)) {
+                dir.make_directory_with_parents(null);
+            }
+            const file = Gio.File.new_for_path(TASKS_PATH);
+            const payload = JSON.stringify(this._tasks || [], null, 2);
+            const bytes = new TextEncoder().encode(payload);
+            file.replace_contents(bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        } catch (e) {
+            console.error(`Goal-UP: Error saving tasks: ${e}`);
+        }
+    }
+
+    _todayIso() {
+        const d = new Date();
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
+
+    _toggleTask(goalId, taskId) {
+        if (!this._tasks) return;
+        const todayStr = this._todayIso();
+        const goal = this._tasks.find(g => g.id === goalId);
+        if (!goal) return;
+        const task = (goal.tasks || []).find(t => t.id === taskId);
+        if (!task) return;
+
+        task.completed = !task.completed;
+        task.completion_date = task.completed ? todayStr : '';
+
+        // Auto-complete goal if every task under it is now complete
+        const tasks = goal.tasks || [];
+        if (tasks.length > 0 && tasks.every(t => t.completed) && !goal.completed) {
+            goal.completed = true;
+            goal.completion_date = todayStr;
+        }
+
+        this._saveTasks();
+        this._computeStats();
+        this._rebuildMenu();
+        this._updateDisplay();
+    }
+
+    _incrementNumericGoal(goalId) {
+        if (!this._tasks) return;
+        const todayStr = this._todayIso();
+        const goal = this._tasks.find(g => g.id === goalId);
+        if (!goal || goal.goal_type !== 'numeric') return;
+
+        const target = Math.max(1, Number(goal.target_value || 10));
+        goal.current_value = Number(goal.current_value || 0) + 1;
+        if (goal.current_value >= target && !goal.completed) {
+            goal.completed = true;
+            goal.completion_date = todayStr;
+        }
+
+        this._saveTasks();
+        this._computeStats();
+        this._rebuildMenu();
+        this._updateDisplay();
+    }
+
     _rebuildMenu() {
         if (!this._indicator) return;
         this._indicator.menu.removeAll();
@@ -177,10 +242,34 @@ export default class GoalUPExtension extends Extension {
 
         let totalTasks = 0;
         let completedTasks = 0;
+        const actionableTasks = [];
+        const todayStr = this._todayIso();
+
         goals.forEach(g => {
             const tasks = g.tasks || [];
             totalTasks += tasks.length;
             completedTasks += tasks.filter(t => t.completed).length;
+            if (!g.completed) {
+                tasks.forEach(t => {
+                    if (!t.completed) {
+                        actionableTasks.push({
+                            goalId: g.id,
+                            goalTitle: g.title || 'Goal',
+                            taskId: t.id,
+                            text: t.text || 'Untitled task',
+                            endDate: t.end_date || '',
+                            isOverdue: Boolean(t.end_date && t.end_date < todayStr),
+                            isToday: t.end_date === todayStr,
+                        });
+                    }
+                });
+            }
+        });
+
+        actionableTasks.sort((a, b) => {
+            if (a.endDate === '' && b.endDate !== '') return 1;
+            if (b.endDate === '' && a.endDate !== '') return -1;
+            return a.endDate.localeCompare(b.endDate);
         });
 
         // Header summary
@@ -204,20 +293,44 @@ export default class GoalUPExtension extends Extension {
             this._indicator.menu.addMenuItem(overdueItem);
         }
 
-        // Numeric goals progress preview (if any active numeric goals exist)
+        // Interactive quick-complete tasks
+        if (actionableTasks.length > 0) {
+            this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            const tasksHdr = new PopupMenu.PopupMenuItem(_('Quick Complete Tasks'), { reactive: false });
+            tasksHdr.label.add_style_class_name('goal-up-menu-section');
+            this._indicator.menu.addMenuItem(tasksHdr);
+
+            actionableTasks.slice(0, 6).forEach(entry => {
+                const dateBadge = entry.endDate ? ` (${entry.endDate})` : '';
+                const item = new PopupMenu.PopupMenuItem(
+                    `☐  ${entry.text} — ${entry.goalTitle}${dateBadge}`
+                );
+                if (entry.isOverdue) {
+                    item.label.add_style_class_name('goal-up-menu-overdue');
+                }
+                item.connect('activate', () => this._toggleTask(entry.goalId, entry.taskId));
+                this._indicator.menu.addMenuItem(item);
+            });
+        }
+
+        // Numeric goals progress preview with quick +1 click
         const numericGoals = goals.filter(g => !g.completed && g.goal_type === 'numeric');
         if (numericGoals.length > 0) {
             this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            const numHdr = new PopupMenu.PopupMenuItem(_('Numeric Targets (click to +1)'), { reactive: false });
+            numHdr.label.add_style_class_name('goal-up-menu-section');
+            this._indicator.menu.addMenuItem(numHdr);
+
             numericGoals.slice(0, 4).forEach(g => {
                 const cur = Number(g.current_value || 0);
                 const tgt = Math.max(1, Number(g.target_value || 10));
                 const pct = Math.min(100, Math.round((cur / tgt) * 100));
                 const unit = g.unit ? ` ${g.unit}` : '';
                 const item = new PopupMenu.PopupMenuItem(
-                    `${g.title}: ${cur}/${tgt}${unit} (${pct}%)`,
-                    { reactive: false }
+                    `+1  ${g.title}: ${cur}/${tgt}${unit} (${pct}%)`
                 );
                 item.label.add_style_class_name('goal-up-menu-stat');
+                item.connect('activate', () => this._incrementNumericGoal(g.id));
                 this._indicator.menu.addMenuItem(item);
             });
         }

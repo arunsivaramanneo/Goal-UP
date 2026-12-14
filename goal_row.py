@@ -85,7 +85,7 @@ class SubTaskRow(Adw.ActionRow):
         self._recurrence = recurrence or "none"
         self._recurrence_days = recurrence_days or ""
 
-        self.set_title(text)
+        self.set_title(GLib.markup_escape_text(text))
         self.set_margin_start(self._depth * 24)
 
         # Checkbox
@@ -201,29 +201,8 @@ class SubTaskRow(Adw.ActionRow):
         self.emit("task-toggled", self._completed)
 
     def _on_delete_clicked(self, button: Gtk.Button) -> None:
-        """Show confirmation dialog before deletion."""
-        dialog = Adw.MessageDialog(
-            heading="Delete Task?",
-            body="Are you sure you want to delete this task? This action cannot be undone."
-        )
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("delete", "Delete")
-        
-        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.set_close_response("cancel")
-        
-        dialog.connect("response", self._on_delete_response)
-        
-        # Present dialog
-        root = self.get_root()
-        if root:
-            dialog.set_transient_for(root); dialog.present()
-            
-    def _on_delete_response(self, dialog: Adw.MessageDialog, response: str) -> None:
-        """Handle delete confirmation response."""
-        if response == "delete":
-            self.emit("task-deleted")
+        """Delete task immediately (recoverable via Undo toast in MainWindow)."""
+        self.emit("task-deleted")
 
     def _on_edit_clicked(self, button: Gtk.Button) -> None:
         # Get list of possible parents (all OTHER tasks in this goal to avoid cycles for now)
@@ -371,9 +350,10 @@ class GoalRow(Adw.ExpanderRow):
         "goal-deleted": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "edit-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "reminder-set": (GObject.SignalFlags.RUN_FIRST, None, (str, str)), # task_text, date
+        "subtask-deleted": (GObject.SignalFlags.RUN_FIRST, None, (object,)), # deleted task dict
     }
 
-    def __init__(self, title: str, description: str = "", completed: bool = False, tasks: list = None, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None):
+    def __init__(self, title: str, description: str = "", completed: bool = False, tasks: list = None, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None, rolled_over_from: int = None, priority: str = "medium", category: str = "", notes: list = None):
         super().__init__()
 
         self._id = id or uuid.uuid4().hex
@@ -396,11 +376,12 @@ class GoalRow(Adw.ExpanderRow):
         self._target_value = max(1.0, float(target_value or 10.0))
         self._unit = unit or ""
         self._target_year = int(target_year) if target_year else date.today().year
+        self._rolled_over_from = int(rolled_over_from) if rolled_over_from else None
+        self._priority = priority if priority in ("high", "medium", "low") else "medium"
+        self._category = (category or "").strip()
+        self._notes = [dict(n) for n in (notes or [])]
 
-        self.set_title(title)
-        if description:
-            self.set_subtitle(description)
-        
+        self.set_title(GLib.markup_escape_text(title))
         self.set_margin_start(self._depth * 24)
 
         # Color indicator
@@ -432,12 +413,6 @@ class GoalRow(Adw.ExpanderRow):
             self.color_indicator.set_draw_func(self._draw_color_indicator)
             
         self.add_prefix(self.color_indicator)
-
-        self.set_title(title)
-        if description:
-            self.set_subtitle(description)
-        
-        self.set_margin_start(self._depth * 24)
 
         # Checkbox for goal completion
         self.check_button = Gtk.CheckButton()
@@ -500,6 +475,13 @@ class GoalRow(Adw.ExpanderRow):
         actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self.add_suffix(actions_box)
 
+        # Priority badge (shown for High / Low priority)
+        self.priority_badge = Gtk.Label(label="")
+        self.priority_badge.add_css_class("caption")
+        self.priority_badge.set_valign(Gtk.Align.CENTER)
+        self.priority_badge.set_margin_end(6)
+        actions_box.append(self.priority_badge)
+
         # Nudge badge (Needs Breakdown / Stalled)
         self.nudge_label = Gtk.Label(label="")
         self.nudge_label.add_css_class("caption")
@@ -550,6 +532,7 @@ class GoalRow(Adw.ExpanderRow):
         actions_box.append(delete_button)
 
         self._sync_numeric_controls()
+        self._update_priority_badge()
         self._update_days_remaining()
         self._update_progress()
         self._update_nudge_badge()
@@ -627,6 +610,31 @@ class GoalRow(Adw.ExpanderRow):
     def target_year(self) -> int:
         return self._target_year
 
+    @property
+    def rolled_over_from(self) -> int | None:
+        return self._rolled_over_from
+
+    @property
+    def priority(self) -> str:
+        return self._priority
+
+    @property
+    def category(self) -> str:
+        return self._category
+
+    @property
+    def notes(self) -> list[dict]:
+        return [dict(n) for n in self._notes]
+
+    def restore_subtask(self, task_dict: dict) -> SubTaskRow:
+        """Restore a previously deleted sub-task from its dictionary snapshot."""
+        row = self._add_subtask_from_dict(task_dict)
+        self.reorder_tasks()
+        self._update_progress()
+        self._update_nudge_badge()
+        self.emit("goal-changed")
+        return row
+
     def get_tasks(self) -> list:
         """Get all sub-tasks as list of dicts."""
         tasks = []
@@ -657,8 +665,8 @@ class GoalRow(Adw.ExpanderRow):
     def color(self) -> str:
         return self._color
 
-    def update_details(self, title: str, description: str, end_date: str = "", parent_id: str = "", color: str = None, end_time: str = "", completion_date: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None) -> None:
-        """Update goal details including completion date, numeric target, and year."""
+    def update_details(self, title: str, description: str, end_date: str = "", parent_id: str = "", color: str = None, end_time: str = "", completion_date: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None, priority: str = None, category: str = None, notes: list = None) -> None:
+        """Update goal details including completion date, numeric target, year, priority, category, and notes."""
         self._title = title
         self._description = description
         self._end_date = end_date
@@ -669,8 +677,16 @@ class GoalRow(Adw.ExpanderRow):
         self._current_value = float(current_value or 0.0)
         self._target_value = max(1.0, float(target_value or 10.0))
         self._unit = unit or ""
+        if priority is not None and priority in ("high", "medium", "low"):
+            self._priority = priority
+        if category is not None:
+            self._category = category.strip()
+        if notes is not None:
+            self._notes = [dict(n) for n in notes]
         if target_year is not None:
             self._target_year = int(target_year)
+            if self._rolled_over_from and self._rolled_over_from >= self._target_year:
+                self._rolled_over_from = None
         self._extend_end_date_to_tasks()
         
         if self._completion_date and not self._completed:
@@ -684,8 +700,9 @@ class GoalRow(Adw.ExpanderRow):
             self._color = color
             self.color_indicator.queue_draw()
             
-        self.set_title(title)
+        self.set_title(GLib.markup_escape_text(title))
         self._sync_numeric_controls()
+        self._update_priority_badge()
         self._update_days_remaining()
         self._update_progress()
         self._update_nudge_badge()
@@ -958,12 +975,25 @@ class GoalRow(Adw.ExpanderRow):
             self._update_days_remaining()
 
     def _on_subtask_deleted(self, subtask_row: SubTaskRow, row: SubTaskRow) -> None:
-        """Handle sub-task deletion."""
+        """Handle sub-task deletion and notify MainWindow for undo support."""
+        snapshot = {
+            "id": row.id,
+            "parent_id": row.parent_id,
+            "text": row.task_text,
+            "completed": row.completed,
+            "end_date": row.end_date,
+            "end_time": row.end_time,
+            "completion_date": getattr(row, "_completion_date", ""),
+            "created_at": row.created_at,
+            "recurrence": row.recurrence,
+            "recurrence_days": row.recurrence_days,
+        }
         if row in self._subtask_rows:
             self._subtask_rows.remove(row)
         self.remove(row)
         self._update_progress()
         self._update_nudge_badge()
+        self.emit("subtask-deleted", snapshot)
         self.emit("goal-changed")
 
     def _sync_numeric_controls(self) -> None:
@@ -1064,30 +1094,26 @@ class GoalRow(Adw.ExpanderRow):
     def _on_edit_clicked(self, button: Gtk.Button) -> None:
         self.emit("edit-requested")
 
-    def _on_delete_clicked(self, button: Gtk.Button) -> None:
-        """Show confirmation dialog before deletion."""
-        dialog = Adw.MessageDialog(
-            heading="Delete Goal?",
-            body="Are you sure you want to delete this goal? All sub-tasks will also be deleted. This action cannot be undone."
-        )
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("delete", "Delete")
-        
-        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.set_close_response("cancel")
-        
-        dialog.connect("response", self._on_delete_response)
-        
-        # Present dialog
-        root = self.get_root()
-        if root:
-            dialog.set_transient_for(root); dialog.present()
+    def _update_priority_badge(self) -> None:
+        """Display a subtle priority badge for High or Low priority goals."""
+        if not hasattr(self, "priority_badge"):
+            return
+        self.priority_badge.remove_css_class("error")
+        self.priority_badge.remove_css_class("dim-label")
+        if self._priority == "high":
+            self.priority_badge.set_label("HIGH")
+            self.priority_badge.add_css_class("error")
+            self.priority_badge.set_visible(True)
+        elif self._priority == "low":
+            self.priority_badge.set_label("LOW")
+            self.priority_badge.add_css_class("dim-label")
+            self.priority_badge.set_visible(True)
+        else:
+            self.priority_badge.set_visible(False)
 
-    def _on_delete_response(self, dialog: Adw.MessageDialog, response: str) -> None:
-        """Handle delete confirmation response."""
-        if response == "delete":
-            self.emit("goal-deleted")
+    def _on_delete_clicked(self, button: Gtk.Button) -> None:
+        """Delete goal immediately (recoverable via Undo toast in MainWindow)."""
+        self.emit("goal-deleted")
 
     def _update_style(self) -> None:
         if self._completed:
@@ -1124,19 +1150,39 @@ class GoalRow(Adw.ExpanderRow):
         """Update the consolidated subtitle with all details."""
         lines = []
         if self._description:
-            lines.append(self._description)
+            lines.append(GLib.markup_escape_text(self._description))
         
         details = []
+        if self._category:
+            details.append(f"<b>Category:</b> {GLib.markup_escape_text(self._category)}")
+        if self._priority != "medium":
+            details.append(f"<b>Priority:</b> {self._priority.capitalize()}")
         details.append(f"<b>Progress:</b> {self.progress_label.get_label()}")
         if self._goal_type == "numeric":
             details.append(f"<b>Target:</b> {self.count_label.get_label()}")
         else:
             details.append(f"<b>Tasks:</b> {self.count_label.get_label()}")
+        try:
+            pct = int(self.progress_label.get_label().rstrip("%"))
+            if pct >= 100:
+                details.append("<b>Milestone:</b> 100%")
+            elif pct >= 75:
+                details.append("<b>Milestone:</b> 75%")
+            elif pct >= 50:
+                details.append("<b>Milestone:</b> 50%")
+            elif pct >= 25:
+                details.append("<b>Milestone:</b> 25%")
+        except ValueError:
+            pass
+        if self._notes:
+            details.append(f"<b>Notes:</b> {len(self._notes)}")
         details.append(f"<b>Age:</b> {self.days_label.get_label()}")
         
         status = self.remaining_label.get_label()
         if status:
             details.append(f"<b>Status:</b> {status}")
+        if self._rolled_over_from and self._rolled_over_from < self._target_year:
+            details.append(f"<b>Carried from:</b> {self._rolled_over_from}")
         
         lines.append(" | ".join(details))
         
