@@ -903,10 +903,12 @@ class NotificationWidget(Adw.Bin):
         today = date.today()
         week_later = today + timedelta(days=7)
         month_later = today + timedelta(days=30)
+        stalled_cutoff = today - timedelta(days=14)
         
         overdue = []
         upcoming_week = []   # List of (date, text) tuples for next 7 days
         upcoming_month = []  # List of (date, text) tuples for days 8-30
+        needs_attention = []
         any_completed_recently = False
         
         for g in self._goals:
@@ -923,6 +925,30 @@ class NotificationWidget(Adw.Bin):
                         elif d <= month_later:
                             upcoming_month.append((d, f"Goal: {g['title']}"))
                     except: pass
+
+                if (g.get("goal_type") or "checklist") == "checklist":
+                    g_tasks = g.get("tasks", [])
+                    if len(g_tasks) == 0:
+                        needs_attention.append(f"{g['title']} — Needs breakdown (0 tasks)")
+                    else:
+                        recent_dates = []
+                        for t in g_tasks:
+                            d_raw = t.get("completion_date", "") if t.get("completed") else t.get("created_at", "")
+                            if d_raw:
+                                try:
+                                    recent_dates.append(datetime.strptime(d_raw[:10], "%Y-%m-%d").date())
+                                except ValueError:
+                                    pass
+                        if not recent_dates:
+                            gcr = (g.get("created_at") or "")[:10]
+                            if gcr:
+                                try:
+                                    if datetime.strptime(gcr, "%Y-%m-%d").date() <= stalled_cutoff:
+                                        needs_attention.append(f"{g['title']} — Stalled 14d+")
+                                except ValueError:
+                                    pass
+                        elif max(recent_dates) <= stalled_cutoff:
+                            needs_attention.append(f"{g['title']} — Stalled 14d+")
             else:
                 cd = g.get("completion_date")
                 if cd:
@@ -1029,12 +1055,18 @@ class NotificationWidget(Adw.Bin):
                 date_str = d.strftime("%b %d")
                 self._add_item(f"{date_str} - {text}")
 
+        # Add "Needs Attention" section (stalled / needs breakdown)
+        if needs_attention:
+            self._add_header("Needs Attention", "warning")
+            for item in needs_attention:
+                self._add_item(item, "warning")
+
         # Alert if no progress
         if not any_completed_recently and self._goals:
             self._add_header("Alert", "warning")
             self._add_item("No progress made in the last week!", "warning")
 
-        if not overdue and not upcoming_week and not upcoming_month and (any_completed_recently or not self._goals):
+        if not overdue and not upcoming_week and not upcoming_month and not needs_attention and (any_completed_recently or not self._goals):
             empty_row = Adw.ActionRow()
             empty_row.set_title("No notifications")
             empty_row.add_css_class("dim-label")

@@ -663,21 +663,6 @@ class GoalRow(Gtk.ListBoxRow):
         self.priority_badge.set_valign(Gtk.Align.CENTER)
         actions_box.append(self.priority_badge)
 
-        # Momentum / check-in streak pill
-        self.momentum_label = Gtk.Label(label="")
-        self.momentum_label.add_css_class("goal-pill")
-        self.momentum_label.set_valign(Gtk.Align.CENTER)
-        self.momentum_label.set_visible(False)
-        actions_box.append(self.momentum_label)
-
-        # Nudge pill (Needs Breakdown / Stalled 14d+)
-        self.nudge_label = Gtk.Label(label="")
-        self.nudge_label.add_css_class("goal-pill")
-        self.nudge_label.add_css_class("goal-pill-warning")
-        self.nudge_label.set_valign(Gtk.Align.CENTER)
-        self.nudge_label.set_visible(False)
-        actions_box.append(self.nudge_label)
-
         # Moved to next year indicator pill (when not achieved this year)
         self.moved_badge = Gtk.Label(label="")
         self.moved_badge.add_css_class("goal-pill")
@@ -703,17 +688,6 @@ class GoalRow(Gtk.ListBoxRow):
         self.inc_button.set_tooltip_text("Increase progress by 1")
         self.inc_button.connect("clicked", lambda _b: self._adjust_numeric(1))
         actions_box.append(self.inc_button)
-
-        # Inline quick check-in button (active goals)
-        self.checkin_button = Gtk.Button()
-        self.checkin_button.set_icon_name("accessories-text-editor-symbolic")
-        self.checkin_button.set_valign(Gtk.Align.CENTER)
-        self.checkin_button.add_css_class("flat")
-        self.checkin_button.add_css_class("circular")
-        self.checkin_button.set_tooltip_text("Add check-in note")
-        self.checkin_button.set_visible(not self._completed)
-        self.checkin_button.connect("clicked", self._on_quick_checkin_clicked)
-        actions_box.append(self.checkin_button)
 
         # Edit button
         edit_button = Gtk.Button()
@@ -759,6 +733,13 @@ class GoalRow(Gtk.ListBoxRow):
             b.connect("clicked", lambda _b, ds=target_str: (more_pop.popdown(), self._on_quick_reschedule(ds)))
             self.reschedule_section.append(b)
         more_box.append(self.reschedule_section)
+
+        self.checkin_button = Gtk.Button(label="Add Check-in Note")
+        self.checkin_button.add_css_class("flat")
+        self.checkin_button.set_halign(Gtk.Align.FILL)
+        self.checkin_button.set_visible(not self._completed)
+        self.checkin_button.connect("clicked", lambda _b: (more_pop.popdown(), self._on_quick_checkin_clicked(_b)))
+        more_box.append(self.checkin_button)
 
         self.move_year_button = Gtk.Button(label=f"Move to {self._target_year + 1}")
         self.move_year_button.add_css_class("flat")
@@ -1656,8 +1637,6 @@ class GoalRow(Gtk.ListBoxRow):
         except ValueError:
             pass
 
-        if self._notes:
-            items.append(f"<b>Notes:</b> {len(self._notes)}")
         items.append(f"<b>Age:</b> {self.days_label.get_label()}")
 
         status = self.remaining_label.get_label()

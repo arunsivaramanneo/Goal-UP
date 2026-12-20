@@ -357,6 +357,7 @@ def build_weekly_review(goals: list[dict]) -> dict:
     overdue = []
     stalled = []
     upcoming = []
+    checkins = []
 
     for goal in goals:
         g_id = goal.get("id", "")
@@ -405,6 +406,34 @@ def build_weekly_review(goals: list[dict]) -> dict:
                     elif max(recent_dates) <= stalled_cutoff:
                         stalled.append({"title": g_title, "reason": "No task activity in 14+ days"})
 
+            # Check-in / momentum summary for active goals
+            notes = goal.get("notes", [])
+            note_dates = [d for d in (_parse_date(n.get("date", "")) for n in notes) if d is not None]
+            if note_dates:
+                latest = max(note_dates)
+                days_ago = (today - latest).days
+                unique_days = sorted(set(note_dates), reverse=True)
+                streak = 0
+                cursor = today if unique_days[0] == today else today - timedelta(days=1)
+                for d in unique_days:
+                    if d == cursor:
+                        streak += 1
+                        cursor -= timedelta(days=1)
+                    elif d < cursor:
+                        break
+                if days_ago <= 0:
+                    status = f"Checked in today ({streak}d streak)" if streak > 1 else "Checked in today"
+                elif days_ago < 7:
+                    status = f"Last check-in {days_ago}d ago ({len(notes)} total)"
+                else:
+                    status = f"Check-in due ({days_ago}d since last)"
+                checkins.append({"title": g_title, "status": status, "due": days_ago >= 7})
+            else:
+                gcr = _parse_date(goal.get("created_at", ""))
+                age_days = (today - gcr).days if gcr else 0
+                if age_days >= 7:
+                    checkins.append({"title": g_title, "status": "No check-ins logged yet", "due": True})
+
         for task in tasks:
             t_id = task.get("id", "")
             t_text = task.get("text", "Untitled task")
@@ -436,6 +465,7 @@ def build_weekly_review(goals: list[dict]) -> dict:
         "overdue": overdue,
         "stalled": stalled,
         "upcoming": upcoming,
+        "checkins": checkins,
     }
 
 
@@ -546,7 +576,32 @@ class WeeklyReviewDialog(Adw.Dialog):
                 r.add_prefix(ico)
                 stalled_group.add(r)
 
-        # 4. Upcoming Next 7 Days
+        # 4. Check-ins & Momentum
+        checkins_group = Adw.PreferencesGroup()
+        checkins = self._review.get("checkins", [])
+        checkins_group.set_title(f"Check-ins & Momentum ({len(checkins)})")
+        checkins_group.set_description("Recent reflections and check-in streaks for active goals")
+        content.append(checkins_group)
+
+        if not checkins:
+            r = Adw.ActionRow()
+            r.set_title("No check-in activity to review yet")
+            r.set_subtitle("Log check-ins from a goal's '...' menu or Edit Goal dialog.")
+            r.add_css_class("dim-label")
+            checkins_group.add(r)
+        else:
+            for item in checkins:
+                r = Adw.ActionRow()
+                r.set_title(item["title"])
+                r.set_subtitle(item["status"])
+                ico = Gtk.Image.new_from_icon_name(
+                    "dialog-warning-symbolic" if item.get("due") else "accessories-text-editor-symbolic"
+                )
+                ico.add_css_class("warning" if item.get("due") else "success")
+                r.add_prefix(ico)
+                checkins_group.add(r)
+
+        # 5. Upcoming Next 7 Days
         upcoming_group = Adw.PreferencesGroup()
         upcoming = self._review["upcoming"]
         upcoming_group.set_title(f"Next 7 Days ({len(upcoming)})")
