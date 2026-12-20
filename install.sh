@@ -32,7 +32,6 @@ cp \
   "$SCRIPT_DIR/timeline_widget.py" \
   "$SCRIPT_DIR/trend_widget.py" \
   "$SCRIPT_DIR/notification_manager.py" \
-  "$SCRIPT_DIR/desktop_widget.py" \
   "$SCRIPT_DIR/gtk_dark.css" \
   "$INSTALL_DIR/"
 

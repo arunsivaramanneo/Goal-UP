@@ -5,7 +5,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk, Gdk, GObject, GLib
+from gi.repository import Adw, Gtk, Gdk, GObject, GLib, Pango
 import cairo
 
 import uuid
@@ -16,6 +16,95 @@ from datetime import datetime, date, timedelta
 def _format_num(val: float) -> str:
     """Format a float cleanly as an integer when it has no fractional part."""
     return str(int(val)) if float(val).is_integer() else f"{val:.1f}"
+
+
+_PILL_CSS_DISPLAYS: set[int] = set()
+
+
+def _ensure_pill_css() -> None:
+    """Install shared pill and metrics-bar CSS once per Gdk.Display."""
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    key = hash(display)
+    if key in _PILL_CSS_DISPLAYS:
+        return
+    _PILL_CSS_DISPLAYS.add(key)
+    css = """
+    .goal-pill {
+        border-radius: 999px;
+        padding: 2px 8px;
+        font-size: 0.78em;
+        font-weight: 600;
+    }
+    .goal-category-pill {
+        background-color: alpha(currentColor, 0.10);
+        color: alpha(currentColor, 0.80);
+    }
+    .goal-pill-muted {
+        background-color: alpha(currentColor, 0.08);
+        color: alpha(currentColor, 0.75);
+    }
+    .goal-pill-warning {
+        background-color: alpha(@warning_color, 0.18);
+        color: @warning_color;
+    }
+    .goal-pill-success {
+        background-color: alpha(@success_color, 0.18);
+        color: @success_color;
+    }
+    .goal-pill-error {
+        background-color: alpha(@error_color, 0.18);
+        color: @error_color;
+    }
+    .goal-metrics-bar {
+        padding-top: 2px;
+        font-size: 0.86em;
+        opacity: 0.85;
+    }
+    .goal-description-box {
+        padding: 6px 10px;
+        border-radius: 6px;
+        background-color: alpha(currentColor, 0.05);
+    }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+
+def _prompt_completion_checkin(widget: Gtk.Widget, item_title: str, is_goal: bool, on_save) -> None:
+    """Prompt the user to add an optional check-in note when completing a goal or task."""
+    root = widget.get_root()
+    if not root:
+        return
+    kind = "Goal" if is_goal else "Task"
+    dialog = Adw.AlertDialog(
+        heading=f"{kind} Completed! Add a Check-in",
+        body=f"Nice work completing '{item_title}'! Want to log a quick check-in note?"
+    )
+    entry = Gtk.Entry()
+    entry.set_placeholder_text("What went well, or what did you learn?")
+    entry.set_hexpand(True)
+    entry.set_activates_default(True)
+    dialog.set_extra_child(entry)
+
+    dialog.add_response("skip", "Skip")
+    dialog.add_response("save", "Save Check-in")
+    dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("save")
+    dialog.set_close_response("skip")
+
+    def _on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+        if response == "save":
+            note_text = entry.get_text().strip()
+            if note_text:
+                on_save(note_text)
+
+    dialog.connect("response", _on_response)
+    dialog.present(root)
 
 
 def _build_reschedule_button(on_pick_date) -> Gtk.MenuButton:
@@ -94,6 +183,14 @@ class SubTaskRow(Adw.ActionRow):
         self.check_button.set_valign(Gtk.Align.CENTER)
         self.check_button.connect("toggled", self._on_check_toggled)
         self.add_prefix(self.check_button)
+
+        # Blocked by incomplete parent task badge
+        self.blocked_badge = Gtk.Image.new_from_icon_name("changes-prevent-symbolic")
+        self.blocked_badge.set_valign(Gtk.Align.CENTER)
+        self.blocked_badge.add_css_class("dim-label")
+        self.blocked_badge.set_margin_end(4)
+        self.blocked_badge.set_visible(False)
+        self.add_suffix(self.blocked_badge)
 
         # Days remaining label (only shown if end_date is set)
         self.remaining_label = Gtk.Label(label="")
@@ -181,6 +278,14 @@ class SubTaskRow(Adw.ActionRow):
         self._depth = value
         self.set_margin_start(value * 24)
 
+    def set_blocked_by_parent(self, blocked: bool, parent_text: str = "") -> None:
+        """Show or hide the dependency lock badge when parent task is incomplete."""
+        if not hasattr(self, "blocked_badge"):
+            return
+        self.blocked_badge.set_visible(blocked and not self._completed)
+        if blocked and not self._completed:
+            self.blocked_badge.set_tooltip_text(f"Blocked by incomplete parent task: {parent_text}")
+
     def _on_quick_reschedule(self, new_date_str: str) -> None:
         """Reschedule this task to a new date."""
         self._end_date = new_date_str
@@ -199,6 +304,17 @@ class SubTaskRow(Adw.ActionRow):
         self._update_days_remaining()
         self._update_style()
         self.emit("task-toggled", self._completed)
+        if self._completed:
+            def _save_task_checkin(note_text: str) -> None:
+                parent_goal = self._get_parent_goal()
+                if parent_goal:
+                    parent_goal._notes.append({
+                        "date": date.today().isoformat(),
+                        "text": f"[{self._text}] {note_text}",
+                    })
+                    parent_goal._update_subtitle()
+                    parent_goal.emit("goal-changed")
+            _prompt_completion_checkin(self, self._text, False, _save_task_checkin)
 
     def _on_delete_clicked(self, button: Gtk.Button) -> None:
         """Delete task immediately (recoverable via Undo toast in MainWindow)."""
@@ -340,7 +456,7 @@ class SubTaskRow(Adw.ActionRow):
             self.reschedule_button.set_visible(is_overdue)
 
 
-class GoalRow(Adw.ExpanderRow):
+class GoalRow(Gtk.ListBoxRow):
     """An expandable row widget representing a goal with sub-tasks."""
 
     __gtype_name__ = "GoalRow"
@@ -349,11 +465,13 @@ class GoalRow(Adw.ExpanderRow):
         "goal-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "goal-deleted": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "edit-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "duplicate-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "move-next-year-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "reminder-set": (GObject.SignalFlags.RUN_FIRST, None, (str, str)), # task_text, date
         "subtask-deleted": (GObject.SignalFlags.RUN_FIRST, None, (object,)), # deleted task dict
     }
 
-    def __init__(self, title: str, description: str = "", completed: bool = False, tasks: list = None, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None, rolled_over_from: int = None, priority: str = "medium", category: str = "", notes: list = None):
+    def __init__(self, title: str, description: str = "", completed: bool = False, tasks: list = None, created_at: str = None, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, color: str = None, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", goal_type: str = "checklist", current_value: float = 0.0, target_value: float = 10.0, unit: str = "", target_year: int = None, rolled_over_from: int = None, moved_to_year: int = None, priority: str = "medium", category: str = "", notes: list = None):
         super().__init__()
 
         self._id = id or uuid.uuid4().hex
@@ -377,56 +495,111 @@ class GoalRow(Adw.ExpanderRow):
         self._unit = unit or ""
         self._target_year = int(target_year) if target_year else date.today().year
         self._rolled_over_from = int(rolled_over_from) if rolled_over_from else None
+        self._moved_to_year = int(moved_to_year) if moved_to_year else None
         self._priority = priority if priority in ("high", "medium", "low") else "medium"
         self._category = (category or "").strip()
         self._notes = [dict(n) for n in (notes or [])]
 
-        self.set_title(GLib.markup_escape_text(title))
+        _ensure_pill_css()
+        self.set_activatable(False)
         self.set_margin_start(self._depth * 24)
+
+        self._root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._root_box.set_margin_top(8)
+        self._root_box.set_margin_bottom(8)
+        self._root_box.set_margin_start(12)
+        self._root_box.set_margin_end(12)
+        self.set_child(self._root_box)
+
+        # Line 1: Color dot, checkbox, goal title + category pill, status pills, buttons, expand toggle
+        header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        header_box.set_hexpand(True)
+        self._root_box.append(header_box)
 
         # Color indicator
         self.color_indicator = Gtk.Image.new_from_icon_name("media-record-symbolic")
         self.color_indicator.set_valign(Gtk.Align.CENTER)
-        
-        # We need to parse color string to Gdk.RGBA to set it
         rgba = Gdk.RGBA()
         if rgba.parse(self._color):
-            # Create a snapshot to draw the colored circle? 
-            # Or just use CSS. But CSS is hard with dynamic colors.
-            # Best is to use custom drawing or a snapshot. 
-            # Actually Gtk.Image doesn't easily support arbitrary colors without CSS provider.
-            # Let's try drawing a crude circle with Gtk.DrawingArea? Too heavy.
-            # Let's use CSS provider with a unique class name? Maybe too many classes.
-            # Let's use a Gtk.Box with a background color using CSS (but inline style is not supported directly in Gtk4 without parsing).
-            # Actually, we can use Gtk.Widget.set_cursor or something? No.
-            
-            # Use a simple helper to apply color to the icon?
-            # In Gtk4, we can use a custom paintable?
-            # Or simpler: Just use a label with a colored unicode circle? 🔴 🟠 🟡 🟢 🔵 🟣 🟤 ⚫ ⚪
-            # But user can pick ANY color.
-            
-            # Let's try inserting a small DrawingArea.
             self.color_indicator = Gtk.DrawingArea()
             self.color_indicator.set_content_width(12)
             self.color_indicator.set_content_height(12)
             self.color_indicator.set_valign(Gtk.Align.CENTER)
             self.color_indicator.set_draw_func(self._draw_color_indicator)
-            
-        self.add_prefix(self.color_indicator)
+        header_box.append(self.color_indicator)
 
         # Checkbox for goal completion
         self.check_button = Gtk.CheckButton()
         self.check_button.set_active(completed)
         self.check_button.set_valign(Gtk.Align.CENTER)
         self.check_button.connect("toggled", self._on_check_toggled)
-        self.add_prefix(self.check_button)
+        header_box.append(self.check_button)
 
-        # Percentage completion label
+        # Title + inline category pill (clickable to expand/collapse)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title_box.set_hexpand(True)
+        title_box.set_valign(Gtk.Align.CENTER)
+        title_click = Gtk.GestureClick.new()
+        title_click.connect("released", lambda _g, _n, _x, _y: self.set_expanded(not self.get_expanded()))
+        title_box.add_controller(title_click)
+        header_box.append(title_box)
+
+        self.title_label = Gtk.Label(label="")
+        self.title_label.set_xalign(0)
+        self.title_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.title_label.set_single_line_mode(True)
+        self.title_label.set_valign(Gtk.Align.CENTER)
+        self.title_label.add_css_class("heading")
+        title_box.append(self.title_label)
+
+        self.category_pill = Gtk.Label(label="")
+        self.category_pill.add_css_class("goal-pill")
+        self.category_pill.add_css_class("goal-category-pill")
+        self.category_pill.set_valign(Gtk.Align.CENTER)
+        self.category_pill.set_visible(False)
+        title_box.append(self.category_pill)
+
+        # Percentage completion label (internal state holders)
         self.progress_label = Gtk.Label(label="0%")
         self.count_label = Gtk.Label(label="0/0")
         self.days_label = Gtk.Label(label="0d")
         self.remaining_label = Gtk.Label(label="")
 
+        # Line 2: Full-width metrics & metadata bar (never squeezed by Line 1 buttons)
+        self.metrics_label = Gtk.Label(label="")
+        self.metrics_label.set_xalign(0)
+        self.metrics_label.set_use_markup(True)
+        self.metrics_label.set_wrap(True)
+        self.metrics_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.metrics_label.add_css_class("goal-metrics-bar")
+        self.metrics_label.set_margin_start(24)
+        self._root_box.append(self.metrics_label)
+
+        # Expanded content: Description (when present) + Tasks list
+        self._revealer = Gtk.Revealer()
+        self._revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self._revealer.set_reveal_child(False)
+        self._root_box.append(self._revealer)
+
+        expanded_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        expanded_box.set_margin_top(6)
+        expanded_box.set_margin_start(16)
+        self._revealer.set_child(expanded_box)
+
+        self.description_label = Gtk.Label(label="")
+        self.description_label.set_xalign(0)
+        self.description_label.set_wrap(True)
+        self.description_label.add_css_class("caption")
+        self.description_label.add_css_class("goal-description-box")
+        self.description_label.set_visible(False)
+        expanded_box.append(self.description_label)
+
+        self._tasks_listbox = Gtk.ListBox()
+        self._tasks_listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._tasks_listbox.add_css_class("boxed-list")
+        expanded_box.append(self._tasks_listbox)
+
+        self._update_title()
         self._update_days_elapsed()
         self._update_days_remaining()
         self._update_subtitle()
@@ -471,25 +644,47 @@ class GoalRow(Adw.ExpanderRow):
         self._update_style()
         self._update_progress()
 
-        # Action buttons box at the very end
-        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        self.add_suffix(actions_box)
+        # Status pills & action buttons on the right side of Line 1
+        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        actions_box.set_valign(Gtk.Align.CENTER)
+        header_box.append(actions_box)
 
-        # Priority badge (shown for High / Low priority)
+        # Blocked by incomplete parent goal badge
+        self.blocked_badge = Gtk.Image.new_from_icon_name("changes-prevent-symbolic")
+        self.blocked_badge.set_valign(Gtk.Align.CENTER)
+        self.blocked_badge.add_css_class("dim-label")
+        self.blocked_badge.set_margin_end(2)
+        self.blocked_badge.set_visible(False)
+        actions_box.append(self.blocked_badge)
+
+        # Priority pill (shown for High / Low priority)
         self.priority_badge = Gtk.Label(label="")
-        self.priority_badge.add_css_class("caption")
+        self.priority_badge.add_css_class("goal-pill")
         self.priority_badge.set_valign(Gtk.Align.CENTER)
-        self.priority_badge.set_margin_end(6)
         actions_box.append(self.priority_badge)
 
-        # Nudge badge (Needs Breakdown / Stalled)
+        # Momentum / check-in streak pill
+        self.momentum_label = Gtk.Label(label="")
+        self.momentum_label.add_css_class("goal-pill")
+        self.momentum_label.set_valign(Gtk.Align.CENTER)
+        self.momentum_label.set_visible(False)
+        actions_box.append(self.momentum_label)
+
+        # Nudge pill (Needs Breakdown / Stalled 14d+)
         self.nudge_label = Gtk.Label(label="")
-        self.nudge_label.add_css_class("caption")
-        self.nudge_label.add_css_class("warning")
+        self.nudge_label.add_css_class("goal-pill")
+        self.nudge_label.add_css_class("goal-pill-warning")
         self.nudge_label.set_valign(Gtk.Align.CENTER)
-        self.nudge_label.set_margin_end(6)
         self.nudge_label.set_visible(False)
         actions_box.append(self.nudge_label)
+
+        # Moved to next year indicator pill (when not achieved this year)
+        self.moved_badge = Gtk.Label(label="")
+        self.moved_badge.add_css_class("goal-pill")
+        self.moved_badge.add_css_class("goal-pill-warning")
+        self.moved_badge.set_valign(Gtk.Align.CENTER)
+        self.moved_badge.set_visible(False)
+        actions_box.append(self.moved_badge)
 
         # Numeric quick -1 / +1 buttons (only visible for numeric goals)
         self.dec_button = Gtk.Button(label="-1")
@@ -509,9 +704,16 @@ class GoalRow(Adw.ExpanderRow):
         self.inc_button.connect("clicked", lambda _b: self._adjust_numeric(1))
         actions_box.append(self.inc_button)
 
-        # Quick reschedule button (visible when overdue)
-        self.reschedule_button = _build_reschedule_button(self._on_quick_reschedule)
-        actions_box.append(self.reschedule_button)
+        # Inline quick check-in button (active goals)
+        self.checkin_button = Gtk.Button()
+        self.checkin_button.set_icon_name("accessories-text-editor-symbolic")
+        self.checkin_button.set_valign(Gtk.Align.CENTER)
+        self.checkin_button.add_css_class("flat")
+        self.checkin_button.add_css_class("circular")
+        self.checkin_button.set_tooltip_text("Add check-in note")
+        self.checkin_button.set_visible(not self._completed)
+        self.checkin_button.connect("clicked", self._on_quick_checkin_clicked)
+        actions_box.append(self.checkin_button)
 
         # Edit button
         edit_button = Gtk.Button()
@@ -519,6 +721,7 @@ class GoalRow(Adw.ExpanderRow):
         edit_button.set_valign(Gtk.Align.CENTER)
         edit_button.add_css_class("flat")
         edit_button.add_css_class("circular")
+        edit_button.set_tooltip_text("Edit goal")
         edit_button.connect("clicked", self._on_edit_clicked)
         actions_box.append(edit_button)
 
@@ -528,14 +731,68 @@ class GoalRow(Adw.ExpanderRow):
         delete_button.set_valign(Gtk.Align.CENTER)
         delete_button.add_css_class("flat")
         delete_button.add_css_class("circular")
+        delete_button.set_tooltip_text("Delete goal")
         delete_button.connect("clicked", self._on_delete_clicked)
         actions_box.append(delete_button)
+
+        # Overflow '...' menu for secondary actions (Reschedule, Move to next year, Duplicate)
+        self.more_button = Gtk.MenuButton()
+        self.more_button.set_icon_name("view-more-symbolic")
+        self.more_button.set_valign(Gtk.Align.CENTER)
+        self.more_button.add_css_class("flat")
+        self.more_button.add_css_class("circular")
+        self.more_button.set_tooltip_text("More actions")
+        more_pop = Gtk.Popover()
+        more_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        more_box.set_margin_top(6)
+        more_box.set_margin_bottom(6)
+        more_box.set_margin_start(6)
+        more_box.set_margin_end(6)
+
+        self.reschedule_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        today_d = date.today()
+        for label, offset in [("Reschedule: Today", 0), ("Reschedule: Tomorrow", 1), ("Reschedule: Next Week", 7)]:
+            b = Gtk.Button(label=label)
+            b.add_css_class("flat")
+            b.set_halign(Gtk.Align.FILL)
+            target_str = (today_d + timedelta(days=offset)).isoformat()
+            b.connect("clicked", lambda _b, ds=target_str: (more_pop.popdown(), self._on_quick_reschedule(ds)))
+            self.reschedule_section.append(b)
+        more_box.append(self.reschedule_section)
+
+        self.move_year_button = Gtk.Button(label=f"Move to {self._target_year + 1}")
+        self.move_year_button.add_css_class("flat")
+        self.move_year_button.set_halign(Gtk.Align.FILL)
+        self.move_year_button.connect("clicked", lambda _b: (more_pop.popdown(), self.emit("move-next-year-requested")))
+        more_box.append(self.move_year_button)
+
+        dup_btn = Gtk.Button(label="Duplicate Goal")
+        dup_btn.add_css_class("flat")
+        dup_btn.set_halign(Gtk.Align.FILL)
+        dup_btn.connect("clicked", lambda _b: (more_pop.popdown(), self.emit("duplicate-requested")))
+        more_box.append(dup_btn)
+
+        more_pop.set_child(more_box)
+        self.more_button.set_popover(more_pop)
+        actions_box.append(self.more_button)
+
+        # Expand / Collapse toggle button
+        self.expand_button = Gtk.Button()
+        self.expand_button.set_icon_name("pan-end-symbolic")
+        self.expand_button.set_valign(Gtk.Align.CENTER)
+        self.expand_button.add_css_class("flat")
+        self.expand_button.add_css_class("circular")
+        self.expand_button.set_tooltip_text("Show/hide tasks & details")
+        self.expand_button.connect("clicked", lambda _b: self.set_expanded(not self.get_expanded()))
+        actions_box.append(self.expand_button)
 
         self._sync_numeric_controls()
         self._update_priority_badge()
         self._update_days_remaining()
         self._update_progress()
         self._update_nudge_badge()
+        self._update_momentum_badge()
+        self._update_moved_indicator()
 
     @property
     def goal_title(self) -> str:
@@ -615,6 +872,10 @@ class GoalRow(Adw.ExpanderRow):
         return self._rolled_over_from
 
     @property
+    def moved_to_year(self) -> int | None:
+        return self._moved_to_year
+
+    @property
     def priority(self) -> str:
         return self._priority
 
@@ -687,6 +948,8 @@ class GoalRow(Adw.ExpanderRow):
             self._target_year = int(target_year)
             if self._rolled_over_from and self._rolled_over_from >= self._target_year:
                 self._rolled_over_from = None
+            if hasattr(self, "move_year_button"):
+                self.move_year_button.set_label(f"Move to {self._target_year + 1}")
         self._extend_end_date_to_tasks()
         
         if self._completion_date and not self._completed:
@@ -700,12 +963,14 @@ class GoalRow(Adw.ExpanderRow):
             self._color = color
             self.color_indicator.queue_draw()
             
-        self.set_title(GLib.markup_escape_text(title))
+        self._update_title()
         self._sync_numeric_controls()
         self._update_priority_badge()
         self._update_days_remaining()
         self._update_progress()
         self._update_nudge_badge()
+        self._update_momentum_badge()
+        self._update_moved_indicator()
         self._update_subtitle()
         self.emit("goal-changed")
 
@@ -721,6 +986,25 @@ class GoalRow(Adw.ExpanderRow):
         radius = min(width, height) / 2
         cr.arc(width / 2, height / 2, radius, 0, 2 * 3.14159)
         cr.fill()
+
+    def add_row(self, child: Gtk.Widget) -> None:
+        """Append a child row to the expandable tasks list."""
+        self._tasks_listbox.append(child)
+
+    def remove_row(self, child: Gtk.Widget) -> None:
+        """Remove a child row from the expandable tasks list."""
+        if child.get_parent() is self._tasks_listbox:
+            self._tasks_listbox.remove(child)
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Expand or collapse the tasks and description drawer."""
+        self._revealer.set_reveal_child(expanded)
+        if hasattr(self, "expand_button"):
+            self.expand_button.set_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
+
+    def get_expanded(self) -> bool:
+        """Return whether the tasks and description drawer is expanded."""
+        return self._revealer.get_reveal_child()
 
     def _add_subtask(self, text: str, completed: bool, end_date: str = "", id: str = None, parent_id: str = "", depth: int = 0, end_time: str = "", recurrence: str = "none", recurrence_days: str = "", created_at: str = None) -> SubTaskRow:
         """Add a sub-task row."""
@@ -750,6 +1034,34 @@ class GoalRow(Adw.ExpanderRow):
             row._completion_date = task["completion_date"]
             row._update_days_remaining()
         return row
+
+    def mark_moved_to_next_year(self, next_year: int, closed_tasks: list[dict]) -> None:
+        """Mark this goal as not achieved in its year and keep only closed tasks."""
+        self._moved_to_year = int(next_year)
+        for row in list(self._subtask_rows):
+            self.remove_row(row)
+        self._subtask_rows.clear()
+        for task in closed_tasks:
+            self._add_subtask_from_dict(task)
+        self.reorder_tasks()
+        self._update_moved_indicator()
+        self._update_progress()
+        self._update_nudge_badge()
+        self._update_subtitle()
+
+    def _update_moved_indicator(self) -> None:
+        """Update the badge and move button when this goal was moved to next year."""
+        if hasattr(self, "moved_badge"):
+            if self._moved_to_year and not self._completed:
+                self.moved_badge.set_label(f"Not achieved · Moved to {self._moved_to_year}")
+                self.moved_badge.set_tooltip_text(
+                    f"This goal was not achieved in {self._target_year} and was moved to {self._moved_to_year}"
+                )
+                self.moved_badge.set_visible(True)
+            else:
+                self.moved_badge.set_visible(False)
+        if hasattr(self, "move_year_button"):
+            self.move_year_button.set_visible(not self._completed and not self._moved_to_year)
 
     def reorder_tasks(self) -> None:
         """Reorder subtask rows to show hierarchy and update indentation."""
@@ -799,11 +1111,10 @@ class GoalRow(Adw.ExpanderRow):
         
         # First, detach all rows EXCEPT the "Add Task" row
         for row in self._subtask_rows:
-            self.remove(row)
+            self.remove_row(row)
         
         # Re-add in order AFTER the "Add Task" row
-        # Adw.ExpanderRow.add_row appends. So we need to remove "Add Task" row too and re-add it at the top.
-        self.remove(self._add_task_row)
+        self.remove_row(self._add_task_row)
         
         # Add "Add Task" row first (at the top)
         self.add_row(self._add_task_row)
@@ -814,6 +1125,15 @@ class GoalRow(Adw.ExpanderRow):
         
         # Update our internal list to match the new order for next time
         self._subtask_rows = ordered_rows
+        self._update_subtask_blocked_badges()
+
+    def _update_subtask_blocked_badges(self) -> None:
+        """Mark subtasks whose parent task is incomplete with a dependency lock badge."""
+        by_id = {r.id: r for r in self._subtask_rows}
+        for row in self._subtask_rows:
+            parent = by_id.get(row.parent_id) if row.parent_id else None
+            blocked = bool(parent and not parent.completed)
+            row.set_blocked_by_parent(blocked, parent.task_text if parent else "")
 
     def _on_reminder_set(self, row: SubTaskRow, date_str: str) -> None:
         """Bubble up reminder-set signal."""
@@ -828,6 +1148,7 @@ class GoalRow(Adw.ExpanderRow):
         self._update_progress()
         self._check_auto_complete()
         self._update_nudge_badge()
+        self._update_subtask_blocked_badges()
         self.emit("goal-changed")
 
     def _check_auto_complete(self) -> None:
@@ -948,10 +1269,34 @@ class GoalRow(Adw.ExpanderRow):
         self._update_progress()
         self._check_auto_complete()
         self._update_nudge_badge()
+        self._update_subtask_blocked_badges()
         self.emit("goal-changed")
 
     def _extend_end_date_to_tasks(self) -> None:
-        """Keep the goal end date at least as late as every task date."""
+        """Propagate child task dates to parent tasks and keep the goal end date at least as late as every task."""
+        by_id = {t.id: t for t in self._subtask_rows}
+        changed = True
+        while changed:
+            changed = False
+            for task in self._subtask_rows:
+                if not task.parent_id or not task.end_date:
+                    continue
+                parent = by_id.get(task.parent_id)
+                if not parent:
+                    continue
+                try:
+                    child_dt = datetime.strptime(task.end_date, "%Y-%m-%d").date()
+                except (TypeError, ValueError):
+                    continue
+                try:
+                    parent_dt = datetime.strptime(parent.end_date, "%Y-%m-%d").date() if parent.end_date else None
+                except (TypeError, ValueError):
+                    parent_dt = None
+                if parent_dt is None or child_dt > parent_dt:
+                    parent._end_date = child_dt.isoformat()
+                    parent._update_days_remaining()
+                    changed = True
+
         task_dates = []
         for task in self._subtask_rows:
             if not task.end_date:
@@ -990,7 +1335,7 @@ class GoalRow(Adw.ExpanderRow):
         }
         if row in self._subtask_rows:
             self._subtask_rows.remove(row)
-        self.remove(row)
+        self.remove_row(row)
         self._update_progress()
         self._update_nudge_badge()
         self.emit("subtask-deleted", snapshot)
@@ -1029,6 +1374,14 @@ class GoalRow(Adw.ExpanderRow):
         self._update_progress()
         self._update_nudge_badge()
         self.emit("goal-changed")
+
+    def set_blocked_by_parent(self, blocked: bool, parent_text: str = "") -> None:
+        """Show or hide the dependency lock badge when parent task is incomplete."""
+        if not hasattr(self, "blocked_badge"):
+            return
+        self.blocked_badge.set_visible(blocked and not self._completed)
+        if blocked and not self._completed:
+            self.blocked_badge.set_tooltip_text(f"Blocked by incomplete parent task: {parent_text}")
 
     def _on_quick_reschedule(self, new_date_str: str) -> None:
         """Reschedule this goal to a new date."""
@@ -1080,6 +1433,111 @@ class GoalRow(Adw.ExpanderRow):
         else:
             self.nudge_label.set_visible(False)
 
+    def set_blocked_by_parent(self, blocked: bool, parent_title: str = "") -> None:
+        """Show or hide the dependency lock badge when parent goal is incomplete."""
+        if not hasattr(self, "blocked_badge"):
+            return
+        self.blocked_badge.set_visible(blocked and not self._completed)
+        if blocked and not self._completed:
+            self.blocked_badge.set_tooltip_text(f"Blocked by incomplete parent goal: {parent_title}")
+
+    def _update_momentum_badge(self) -> None:
+        """Show check-in momentum / streak status on active goals."""
+        if not hasattr(self, "momentum_label"):
+            return
+        self.momentum_label.remove_css_class("goal-pill-success")
+        self.momentum_label.remove_css_class("goal-pill-warning")
+        self.momentum_label.remove_css_class("goal-pill-muted")
+        if self._completed:
+            self.momentum_label.set_visible(False)
+            return
+
+        today = date.today()
+        note_dates = []
+        for n in self._notes:
+            d_str = (n.get("date") or "")[:10]
+            if d_str:
+                try:
+                    note_dates.append(datetime.strptime(d_str, "%Y-%m-%d").date())
+                except ValueError:
+                    pass
+
+        if note_dates:
+            latest = max(note_dates)
+            days_ago = (today - latest).days
+            unique_days = sorted(set(note_dates), reverse=True)
+            streak = 0
+            cursor = today if unique_days[0] == today else today - timedelta(days=1)
+            for d in unique_days:
+                if d == cursor:
+                    streak += 1
+                    cursor -= timedelta(days=1)
+                elif d < cursor:
+                    break
+
+            if days_ago <= 0:
+                label = f"🔥 {streak}d streak" if streak > 1 else "🔥 Checked in today"
+                self.momentum_label.add_css_class("goal-pill-success")
+            elif days_ago < 7:
+                label = f"Check-in {days_ago}d ago"
+                self.momentum_label.add_css_class("goal-pill-muted")
+            else:
+                label = f"Check-in due ({days_ago}d)"
+                self.momentum_label.add_css_class("goal-pill-warning")
+
+            self.momentum_label.set_label(label)
+            self.momentum_label.set_tooltip_text(f"{len(self._notes)} check-in(s) logged")
+            self.momentum_label.set_visible(True)
+        else:
+            try:
+                created_d = datetime.fromisoformat(self._created_at).date()
+                age_days = (today - created_d).days
+            except (ValueError, TypeError):
+                age_days = 0
+            if age_days >= 7:
+                self.momentum_label.set_label("No check-ins yet")
+                self.momentum_label.add_css_class("goal-pill-warning")
+                self.momentum_label.set_tooltip_text("Click the note button to log a check-in")
+                self.momentum_label.set_visible(True)
+            else:
+                self.momentum_label.set_visible(False)
+
+    def _on_quick_checkin_clicked(self, _button: Gtk.Button) -> None:
+        """Open a quick inline check-in dialog for an active goal."""
+        root = self.get_root()
+        if not root:
+            return
+        dialog = Adw.AlertDialog(
+            heading="Quick Check-in",
+            body=f"Log a progress note or reflection for '{self._title}':"
+        )
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("How is it going? Any wins or blockers?")
+        entry.set_hexpand(True)
+        entry.set_activates_default(True)
+        dialog.set_extra_child(entry)
+
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("save", "Save Check-in")
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("save")
+        dialog.set_close_response("cancel")
+
+        def _on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            if response == "save":
+                note_text = entry.get_text().strip()
+                if note_text:
+                    self._notes.append({
+                        "date": date.today().isoformat(),
+                        "text": note_text,
+                    })
+                    self._update_subtitle()
+                    self._update_momentum_badge()
+                    self.emit("goal-changed")
+
+        dialog.connect("response", _on_response)
+        dialog.present(root)
+
     def _on_check_toggled(self, button: Gtk.CheckButton) -> None:
         self._completed = button.get_active()
         if self._completed:
@@ -1089,24 +1547,36 @@ class GoalRow(Adw.ExpanderRow):
         self._update_style()
         self._update_days_remaining()
         self._update_nudge_badge()
+        self._update_momentum_badge()
+        self._update_moved_indicator()
         self.emit("goal-changed")
+        if self._completed:
+            def _save_goal_checkin(note_text: str) -> None:
+                self._notes.append({
+                    "date": date.today().isoformat(),
+                    "text": note_text,
+                })
+                self._update_subtitle()
+                self._update_momentum_badge()
+                self.emit("goal-changed")
+            _prompt_completion_checkin(self, self._title, True, _save_goal_checkin)
 
     def _on_edit_clicked(self, button: Gtk.Button) -> None:
         self.emit("edit-requested")
 
     def _update_priority_badge(self) -> None:
-        """Display a subtle priority badge for High or Low priority goals."""
+        """Display a subtle priority pill for High or Low priority goals."""
         if not hasattr(self, "priority_badge"):
             return
-        self.priority_badge.remove_css_class("error")
-        self.priority_badge.remove_css_class("dim-label")
+        self.priority_badge.remove_css_class("goal-pill-error")
+        self.priority_badge.remove_css_class("goal-pill-muted")
         if self._priority == "high":
             self.priority_badge.set_label("HIGH")
-            self.priority_badge.add_css_class("error")
+            self.priority_badge.add_css_class("goal-pill-error")
             self.priority_badge.set_visible(True)
         elif self._priority == "low":
             self.priority_badge.set_label("LOW")
-            self.priority_badge.add_css_class("dim-label")
+            self.priority_badge.add_css_class("goal-pill-muted")
             self.priority_badge.set_visible(True)
         else:
             self.priority_badge.set_visible(False)
@@ -1116,6 +1586,8 @@ class GoalRow(Adw.ExpanderRow):
         self.emit("goal-deleted")
 
     def _update_style(self) -> None:
+        if hasattr(self, "checkin_button"):
+            self.checkin_button.set_visible(not self._completed)
         if self._completed:
             self.add_css_class("dim-label")
         else:
@@ -1146,47 +1618,58 @@ class GoalRow(Adw.ExpanderRow):
         self.count_label.set_label(f"{completed_count}/{total_count}")
         self._update_subtitle()
 
+    def _update_title(self) -> None:
+        """Update Line 1 goal title and category pill."""
+        if hasattr(self, "title_label"):
+            self.title_label.set_label(self._title)
+        if hasattr(self, "category_pill"):
+            if self._category:
+                self.category_pill.set_label(self._category)
+                self.category_pill.set_visible(True)
+            else:
+                self.category_pill.set_visible(False)
+
     def _update_subtitle(self) -> None:
-        """Update the consolidated subtitle with all details."""
-        lines = []
-        if self._description:
-            lines.append(GLib.markup_escape_text(self._description))
-        
-        details = []
-        if self._category:
-            details.append(f"<b>Category:</b> {GLib.markup_escape_text(self._category)}")
-        if self._priority != "medium":
-            details.append(f"<b>Priority:</b> {self._priority.capitalize()}")
-        details.append(f"<b>Progress:</b> {self.progress_label.get_label()}")
+        """Update Line 2 full-width metrics bar and expanded description label."""
+        if hasattr(self, "description_label"):
+            if self._description:
+                self.description_label.set_label(self._description)
+                self.description_label.set_visible(True)
+            else:
+                self.description_label.set_visible(False)
+
+        items = [f"<b>Progress:</b> {self.progress_label.get_label()}"]
         if self._goal_type == "numeric":
-            details.append(f"<b>Target:</b> {self.count_label.get_label()}")
+            items.append(f"<b>Target:</b> {self.count_label.get_label()}")
         else:
-            details.append(f"<b>Tasks:</b> {self.count_label.get_label()}")
+            items.append(f"<b>Tasks:</b> {self.count_label.get_label()}")
         try:
             pct = int(self.progress_label.get_label().rstrip("%"))
             if pct >= 100:
-                details.append("<b>Milestone:</b> 100%")
+                items.append("<b>Milestone:</b> 100%")
             elif pct >= 75:
-                details.append("<b>Milestone:</b> 75%")
+                items.append("<b>Milestone:</b> 75%")
             elif pct >= 50:
-                details.append("<b>Milestone:</b> 50%")
+                items.append("<b>Milestone:</b> 50%")
             elif pct >= 25:
-                details.append("<b>Milestone:</b> 25%")
+                items.append("<b>Milestone:</b> 25%")
         except ValueError:
             pass
+
         if self._notes:
-            details.append(f"<b>Notes:</b> {len(self._notes)}")
-        details.append(f"<b>Age:</b> {self.days_label.get_label()}")
-        
+            items.append(f"<b>Notes:</b> {len(self._notes)}")
+        items.append(f"<b>Age:</b> {self.days_label.get_label()}")
+
         status = self.remaining_label.get_label()
         if status:
-            details.append(f"<b>Status:</b> {status}")
+            items.append(f"<b>Status:</b> {GLib.markup_escape_text(status)}")
         if self._rolled_over_from and self._rolled_over_from < self._target_year:
-            details.append(f"<b>Carried from:</b> {self._rolled_over_from}")
-        
-        lines.append(" | ".join(details))
-        
-        self.set_subtitle("\n".join(lines))
+            items.append(f"<b>Carried from:</b> {self._rolled_over_from}")
+        if self._moved_to_year and not self._completed:
+            items.append(f"<b>Moved:</b> {self._target_year} → {self._moved_to_year}")
+
+        if hasattr(self, "metrics_label"):
+            self.metrics_label.set_markup("  ·  ".join(items))
     def _update_days_elapsed(self) -> None:
         """Update the days elapsed label based on creation date."""
         try:
@@ -1206,15 +1689,15 @@ class GoalRow(Adw.ExpanderRow):
             else:
                 self.remaining_label.set_label("Completed")
             self.remaining_label.remove_css_class("error")
-            if hasattr(self, "reschedule_button"):
-                self.reschedule_button.set_visible(False)
+            if hasattr(self, "reschedule_section"):
+                self.reschedule_section.set_visible(False)
             self._update_subtitle()
             return
 
         if not self._end_date:
             self.remaining_label.set_label("")
-            if hasattr(self, "reschedule_button"):
-                self.reschedule_button.set_visible(False)
+            if hasattr(self, "reschedule_section"):
+                self.reschedule_section.set_visible(False)
             self._update_subtitle()
             return
 
@@ -1235,7 +1718,7 @@ class GoalRow(Adw.ExpanderRow):
         except (ValueError, TypeError):
             self.remaining_label.set_label("")
 
-        if hasattr(self, "reschedule_button"):
-            self.reschedule_button.set_visible(is_overdue)
+        if hasattr(self, "reschedule_section"):
+            self.reschedule_section.set_visible(is_overdue)
         
         self._update_subtitle()

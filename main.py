@@ -25,11 +25,6 @@ class GoalUpApplication(Adw.Application):
 
     def do_activate(self) -> None:
         """Handle application activation — always raise the MainWindow."""
-        # Search for an existing MainWindow among all application windows.
-        # We must NOT use get_active_window() here because the floating
-        # DesktopWidget is also an app window and may be the "active" one,
-        # which would cause the launcher click to only raise the widget
-        # instead of opening the full application.
         main_window = None
         for win in self.get_windows():
             if isinstance(win, MainWindow):

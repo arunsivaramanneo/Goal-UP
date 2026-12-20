@@ -2,6 +2,7 @@
 
 import json
 import os
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def get_settings_path() -> Path:
 def load_settings() -> dict:
     """Load settings from the JSON file."""
     path = get_settings_path()
-    default_settings = {"theme": "system", "widget_visible": False}
+    default_settings = {"theme": "system"}
     
     if not path.exists():
         return default_settings
@@ -34,8 +35,6 @@ def load_settings() -> dict:
             # Ensure default theme if missing
             if "theme" not in settings:
                 settings["theme"] = "system"
-            if "widget_visible" not in settings:
-                settings["widget_visible"] = False
             return settings
     except (json.JSONDecodeError, IOError):
         return default_settings
@@ -70,26 +69,78 @@ def _infer_goal_year(goal: dict, fallback_year: int) -> int:
     return fallback_year
 
 
+def _filter_tasks_preserving_hierarchy(tasks: list[dict], keep_completed: bool) -> list[dict]:
+    """Return copies of tasks matching keep_completed, clearing orphaned parent links."""
+    filtered = [dict(t) for t in tasks if bool(t.get("completed", False)) is keep_completed]
+    valid_ids = {t.get("id") for t in filtered if t.get("id")}
+    for t in filtered:
+        p_id = t.get("parent_id", "")
+        if p_id and p_id not in valid_ids:
+            t["parent_id"] = ""
+            t["depth"] = 0
+    return filtered
+
+
+def split_goal_for_next_year(
+    goal: dict, target_year: int, source_year: int | None = None
+) -> tuple[dict, dict]:
+    """Split an incomplete goal when moving it to target_year.
+
+    Keeps the original goal with its closed (completed) tasks in source_year marked
+    with ``moved_to_year = target_year``, and returns a new goal for target_year
+    containing only pending/active tasks and ``rolled_over_from = source_year``.
+    """
+    src_year = source_year if source_year is not None else _infer_goal_year(goal, target_year - 1)
+    tasks = goal.get("tasks", [])
+
+    closed_tasks = _filter_tasks_preserving_hierarchy(tasks, keep_completed=True)
+    pending_tasks = _filter_tasks_preserving_hierarchy(tasks, keep_completed=False)
+
+    kept_goal = dict(goal)
+    kept_goal["target_year"] = src_year
+    kept_goal["tasks"] = closed_tasks
+    kept_goal["moved_to_year"] = target_year
+
+    next_goal = dict(goal)
+    next_goal["id"] = uuid.uuid4().hex
+    next_goal["target_year"] = target_year
+    next_goal["completed"] = False
+    next_goal["completion_date"] = ""
+    next_goal["tasks"] = pending_tasks
+    next_goal.pop("moved_to_year", None)
+    next_goal["rolled_over_from"] = goal.get("rolled_over_from") or src_year
+
+    return kept_goal, next_goal
+
+
 def rollover_incomplete_goals(goals: list[dict], target_year: int | None = None) -> tuple[list[dict], int]:
-    """Carry over incomplete goals (and all tasks under them) from earlier years to target_year.
+    """Carry over incomplete goals and pending tasks from earlier years to target_year.
+
+    The original goal and its closed tasks remain in the source year marked with
+    ``moved_to_year``, while a new goal with only pending/active tasks is created
+    for ``target_year``.
 
     Returns (updated_goals, rolled_over_count).
     """
     target_year = target_year or date.today().year
     rolled_count = 0
+    updated_goals: list[dict] = []
 
     for goal in goals:
-        if goal.get("completed", False):
+        if goal.get("completed", False) or goal.get("moved_to_year"):
+            updated_goals.append(goal)
             continue
 
         goal_year = _infer_goal_year(goal, target_year)
         if goal_year < target_year:
-            if not goal.get("rolled_over_from"):
-                goal["rolled_over_from"] = goal_year
-            goal["target_year"] = target_year
+            kept_goal, next_goal = split_goal_for_next_year(goal, target_year, source_year=goal_year)
+            updated_goals.append(kept_goal)
+            updated_goals.append(next_goal)
             rolled_count += 1
+        else:
+            updated_goals.append(goal)
 
-    return goals, rolled_count
+    return updated_goals, rolled_count
 
 
 def load_tasks() -> list[dict]:
